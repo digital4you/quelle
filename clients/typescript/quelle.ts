@@ -26,13 +26,11 @@ export type PageAction =
 export interface SearchKeys {
   brave?: string;
   mojeek?: string;
-  mwmbl?: string;
 }
 
 const SEARCH_KEY_HEADERS: Record<keyof SearchKeys, string> = {
   brave: "X-Brave-Search-Api-Key",
   mojeek: "X-Mojeek-Api-Key",
-  mwmbl: "X-Mwmbl-Api-Key",
 };
 
 export interface QuelleClientOptions {

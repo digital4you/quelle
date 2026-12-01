@@ -88,12 +88,11 @@ struct NativeEngine {
     provider: Provider,
 }
 
-/// Request headers through which a caller supplies its own search engine
+/// Request headers through which a caller supplies its own web search
 /// credentials, paired with the engine each one enables.
-const CALLER_KEY_HEADERS: [(&str, &str); 3] = [
+const CALLER_KEY_HEADERS: [(&str, &str); 2] = [
     ("x-brave-search-api-key", "brave"),
     ("x-mojeek-api-key", "mojeek"),
-    ("x-mwmbl-api-key", "mwmbl"),
 ];
 const CALLER_KEY_MAX_LEN: usize = 256;
 
@@ -165,9 +164,6 @@ impl KeyedEngines {
                 "mojeek" => Provider::Mojeek {
                     endpoint: self.mojeek.clone(),
                     key: key.to_owned(),
-                },
-                "mwmbl" => Provider::Mwmbl {
-                    key: Some(key.to_owned()),
                 },
                 _ => unreachable!("caller key header without engine"),
             };
@@ -309,6 +305,17 @@ pub fn configure_engines(client: &Client, service_token: &str) -> Result<EngineP
 }
 
 impl SearchEngine for NativeEngine {
+    fn general_web(&self) -> bool {
+        matches!(
+            self.provider,
+            Provider::Brave { .. }
+                | Provider::Html(_)
+                | Provider::Mwmbl { .. }
+                | Provider::Mojeek { .. }
+                | Provider::Searxng { .. }
+        )
+    }
+
     fn spacing(&self) -> Duration {
         match &self.provider {
             Provider::Mwmbl { key: Some(_) } => Duration::from_millis(200),

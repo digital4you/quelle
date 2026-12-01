@@ -197,13 +197,12 @@ The output limit for `/api/content` is 2 MiB of UTF-8 text per source. `metadata
 
 ### Caller-supplied search keys
 
-A caller can bring its own key for a keyed search engine by sending it as a request header. This works on every endpoint that searches: `/api/answer`, `/api/content`, `/api/scrape` and `/api/extract`.
+A caller can bring its own key for a web search API by sending it as a request header. This works on every endpoint that searches: `/api/answer`, `/api/content`, `/api/scrape` and `/api/extract`.
 
 | Header | Engine |
 | --- | --- |
 | `X-Brave-Search-Api-Key` | `brave` |
 | `X-Mojeek-Api-Key` | `mojeek` |
-| `X-Mwmbl-Api-Key` | `mwmbl` (identified access) |
 
 ```sh
 curl -sS http://127.0.0.1:3000/api/content \
@@ -212,7 +211,7 @@ curl -sS http://127.0.0.1:3000/api/content \
   --data '{"query":"IANA example domains","limit":3}'
 ```
 
-For that request, each supplied key adds its engine to the configured engines, or replaces the server's own credential when the operator already enabled that engine. In `fuse` mode the engines run in parallel as usual; in `rotate` mode Quelle tries caller engines first and falls back to the configured ones. This also works with `QUELLE_SEARCH_ENGINES=none`, which then means "search only with caller keys". The endpoint stays operator-controlled (`BRAVE_SEARCH_URL`, `MOJEEK_SEARCH_URL`); the caller supplies only the key.
+For that request, the caller's engines replace all configured general web engines (`brave`, `mojeek`, `duckduckgo`, `yahoo_jp`, `seznam`, `marginalia`, `naver`, `bing`, `mwmbl`, `searxng`). Configured specialist engines (`wikipedia`, `mdn`, `ietf`, `crossref`, `pubmed`, `gdelt`, `rss_news`, `stackexchange`, `hackernews`, `arxiv`, `openalex`, `github`) keep running for queries that match them, so their extra sources still reach the results. In `fuse` mode these engines run in parallel as usual; in `rotate` mode Quelle tries the caller engines first and falls back to the specialist engines. This also works with `QUELLE_SEARCH_ENGINES=none`, which then means "search only with caller keys". The endpoint stays operator-controlled (`BRAVE_SEARCH_URL`, `MOJEEK_SEARCH_URL`); the caller supplies only the key.
 
 A rate limit on a caller key puts only that request's engine into cooldown and never pauses the shared engines. Results are cached for 15 minutes per query and per set of caller-keyed engines, so another request with the same query and the same engines can be answered from the cache without calling the provider again. Keys must be 1–256 printable, non-space ASCII characters, may appear once per engine, and must differ from `QUELLE_TOKEN` and `QUELLE_MODEL_API_KEY`. Otherwise Quelle returns `400 invalid_search_credentials` after authenticating the request. Engine metrics in `/api/status` cover only the configured engines.
 
@@ -241,7 +240,7 @@ Set `QUELLE_SEARCH_ENGINES` to a comma-separated list of engines. With the varia
 | `brave` | Brave Web Search API | `BRAVE_SEARCH_API_KEY` required, or per request via `X-Brave-Search-Api-Key` |
 | `duckduckgo` | DuckDuckGo HTML web results (with locale `kl=` and desktop headers) | None |
 | `bing` | Bing web results, parsed from the result page. Not enabled by default; check Bing's terms of use before enabling it. | None |
-| `mwmbl` | Mwmbl open web index (JSON API) | Anonymous or optional `MWMBL_API_KEY` / `X-Mwmbl-Api-Key` |
+| `mwmbl` | Mwmbl open web index (JSON API) | Anonymous or optional `MWMBL_API_KEY` |
 | `mojeek` | Mojeek web index (JSON API) | `MOJEEK_API_KEY` required, or per request via `X-Mojeek-Api-Key` |
 | `wikipedia` | Wikipedia articles in the query language (`de`, `fr`, `it`, or `en`) | None |
 | `stackexchange` | Stack Overflow Q&A (official Stack Exchange v2.3 API; alias `stackoverflow`) | None |

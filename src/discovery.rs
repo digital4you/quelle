@@ -91,6 +91,11 @@ pub trait SearchEngine: Send + Sync {
     fn is_primary(&self) -> bool {
         self.weight() >= 1.0
     }
+    /// General web search, as opposed to a specialist source such as
+    /// Wikipedia or PubMed that adds results only for matching queries.
+    fn general_web(&self) -> bool {
+        true
+    }
     fn supports_query(&self, _query: &Query) -> bool {
         true
     }
@@ -283,10 +288,11 @@ impl Slot {
     }
 }
 
-/// Engines built from search credentials the caller sent with one request.
-/// They run alongside the configured engines and replace a configured engine
-/// of the same name. Their cooldown and pacing last only for the request, so
-/// a caller's rate limit never pauses the shared engines.
+/// Web search engines built from credentials the caller sent with one
+/// request. They stand in for every configured general web engine, while
+/// configured specialist engines keep contributing to matching queries.
+/// Their cooldown lasts only for the request, so a caller's rate limit never
+/// pauses the shared engines.
 #[derive(Default)]
 pub struct CallerEngines {
     slots: Vec<Slot>,
@@ -296,9 +302,7 @@ pub struct CallerEngines {
 
 impl CallerEngines {
     fn replaces(&self, slot: &Slot) -> bool {
-        self.slots
-            .iter()
-            .any(|own| own.engine.name() == slot.engine.name())
+        !self.slots.is_empty() && slot.engine.general_web()
     }
 }
 

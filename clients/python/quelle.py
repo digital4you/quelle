@@ -21,14 +21,13 @@ class QuelleError(RuntimeError):
 SEARCH_KEY_HEADERS = {
     "brave": "X-Brave-Search-Api-Key",
     "mojeek": "X-Mojeek-Api-Key",
-    "mwmbl": "X-Mwmbl-Api-Key",
 }
 
 
 class QuelleClient:
     """Thin, stdlib-only client for all Quelle endpoints.
 
-    ``search_keys`` maps engine names (``brave``, ``mojeek``, ``mwmbl``) to the
+    ``search_keys`` maps engine names (``brave``, ``mojeek``) to the
     caller's own API keys, sent as headers with every request.
     """
 
