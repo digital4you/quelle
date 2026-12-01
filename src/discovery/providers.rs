@@ -8,9 +8,13 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use regex::Regex;
-use reqwest::{Client, Response, StatusCode, header};
+use reqwest::{
+    Client, Response, StatusCode,
+    header::{self, HeaderMap, HeaderValue},
+};
 use scraper::{Html, Selector};
 use serde::Deserialize;
+use subtle::ConstantTimeEq;
 use url::Url;
 
 use super::{
@@ -84,6 +88,98 @@ struct NativeEngine {
     provider: Provider,
 }
 
+/// Request headers through which a caller supplies its own search engine
+/// credentials, paired with the engine each one enables.
+const CALLER_KEY_HEADERS: [(&str, &str); 3] = [
+    ("x-brave-search-api-key", "brave"),
+    ("x-mojeek-api-key", "mojeek"),
+    ("x-mwmbl-api-key", "mwmbl"),
+];
+const CALLER_KEY_MAX_LEN: usize = 256;
+
+/// Search engine credentials copied from request headers. They stay
+/// unchecked until the request is authenticated; see
+/// [`EnginePool::caller_engines`].
+#[derive(Default)]
+pub struct CallerKeys(Vec<(&'static str, HeaderValue)>);
+
+impl CallerKeys {
+    pub fn read(headers: &HeaderMap) -> Self {
+        Self(
+            CALLER_KEY_HEADERS
+                .iter()
+                .flat_map(|&(name, engine)| {
+                    headers
+                        .get_all(name)
+                        .iter()
+                        .map(move |value| (engine, value.clone()))
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Builds request-scoped engines from caller credentials. Endpoints stay
+/// operator-controlled; a caller supplies only the key.
+pub(super) struct KeyedEngines {
+    client: Client,
+    brave: Url,
+    mojeek: Url,
+    /// Service token and model key. A caller key equal to either is refused,
+    /// so a misplaced secret is never sent to a search provider.
+    reserved: Vec<String>,
+}
+
+impl KeyedEngines {
+    pub(super) fn build(
+        &self,
+        keys: CallerKeys,
+    ) -> Result<Vec<Box<dyn SearchEngine>>, &'static str> {
+        const INVALID: &str = "invalid_search_credentials";
+        let mut seen = HashSet::new();
+        let mut engines: Vec<Box<dyn SearchEngine>> = vec![];
+        for (engine, value) in keys.0 {
+            if !seen.insert(engine) {
+                return Err(INVALID);
+            }
+            let key = value.to_str().map_err(|_| INVALID)?;
+            if key.is_empty()
+                || key.len() > CALLER_KEY_MAX_LEN
+                || !key.bytes().all(|b| b.is_ascii_graphic())
+                || self
+                    .reserved
+                    .iter()
+                    .any(|secret| bool::from(secret.as_bytes().ct_eq(key.as_bytes())))
+            {
+                return Err(INVALID);
+            }
+            let provider = match engine {
+                "brave" => Provider::Brave {
+                    endpoint: self.brave.clone(),
+                    key: secret_header(key.to_owned(), INVALID)?,
+                },
+                "mojeek" => Provider::Mojeek {
+                    endpoint: self.mojeek.clone(),
+                    key: key.to_owned(),
+                },
+                "mwmbl" => Provider::Mwmbl {
+                    key: Some(key.to_owned()),
+                },
+                _ => unreachable!("caller key header without engine"),
+            };
+            engines.push(Box::new(NativeEngine {
+                client: self.client.clone(),
+                provider,
+            }));
+        }
+        Ok(engines)
+    }
+}
+
 fn api_endpoint(name: &'static str, default: &str) -> Result<Url, &'static str> {
     match env::var(name) {
         Ok(value) => endpoint(&value, name),
@@ -112,12 +208,25 @@ pub fn configure_engines(client: &Client, service_token: &str) -> Result<EngineP
         Err(env::VarError::NotPresent) => DiscoveryMode::Fuse,
         Err(_) => return Err("QUELLE_SEARCH_MODE"),
     };
-    if setting.trim() == "none" {
-        return Ok(EnginePool::with_mode(vec![], mode));
-    }
     let mut keys = HashSet::from([service_token.to_owned()]);
     if let Ok(key) = env::var("QUELLE_MODEL_API_KEY") {
         keys.insert(key);
+    }
+    let brave_endpoint = api_endpoint(
+        "BRAVE_SEARCH_URL",
+        "https://api.search.brave.com/res/v1/web/search",
+    )?;
+    let mojeek_endpoint = api_endpoint("MOJEEK_SEARCH_URL", "https://api.mojeek.com/search")?;
+    let keyed = KeyedEngines {
+        client: client.clone(),
+        brave: brave_endpoint.clone(),
+        mojeek: mojeek_endpoint.clone(),
+        reserved: keys.iter().cloned().collect(),
+    };
+    if setting.trim() == "none" {
+        let mut pool = EnginePool::with_mode(vec![], mode);
+        pool.keyed = Some(keyed);
+        return Ok(pool);
     }
     let mut load_key = |name| {
         let value = env_text(name)?;
@@ -134,10 +243,7 @@ pub fn configure_engines(client: &Client, service_token: &str) -> Result<EngineP
         }
         let provider = match name {
             "brave" => Provider::Brave {
-                endpoint: api_endpoint(
-                    "BRAVE_SEARCH_URL",
-                    "https://api.search.brave.com/res/v1/web/search",
-                )?,
+                endpoint: brave_endpoint.clone(),
                 key: secret_header(load_key("BRAVE_SEARCH_API_KEY")?, "BRAVE_SEARCH_API_KEY")?,
             },
             "bing" => Provider::Html(HtmlEngine::Bing),
@@ -153,7 +259,7 @@ pub fn configure_engines(client: &Client, service_token: &str) -> Result<EngineP
                     .transpose()?,
             },
             "mojeek" => Provider::Mojeek {
-                endpoint: api_endpoint("MOJEEK_SEARCH_URL", "https://api.mojeek.com/search")?,
+                endpoint: mojeek_endpoint.clone(),
                 key: load_key("MOJEEK_API_KEY")?,
             },
             "wikipedia" => Provider::Wikipedia,
@@ -197,7 +303,9 @@ pub fn configure_engines(client: &Client, service_token: &str) -> Result<EngineP
             provider,
         }));
     }
-    Ok(EnginePool::with_mode(engines, mode))
+    let mut pool = EnginePool::with_mode(engines, mode);
+    pool.keyed = Some(keyed);
+    Ok(pool)
 }
 
 impl SearchEngine for NativeEngine {

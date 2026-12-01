@@ -59,6 +59,7 @@ async fn lookup(
             count: 3,
             spellcheck: false,
         },
+        &CallerEngines::default(),
         &AtomicUsize::new(retries),
     )
     .await
@@ -212,6 +213,7 @@ async fn fuse_mode_fans_out_in_parallel_and_boosts_consensus_results_via_rrf() {
                 count: 5,
                 spellcheck: false,
             },
+            &CallerEngines::default(),
             &AtomicUsize::new(6),
         )
         .await
@@ -252,6 +254,7 @@ async fn fuse_mode_cuts_off_slow_straggler_after_grace_window() {
                 count: 5,
                 spellcheck: false,
             },
+            &CallerEngines::default(),
             &AtomicUsize::new(6),
         )
         .await
@@ -383,6 +386,7 @@ async fn fuse_mode_waits_for_primary_engine_when_fast_secondary_finishes_first()
                 count: 5,
                 spellcheck: false,
             },
+            &CallerEngines::default(),
             &AtomicUsize::new(6),
         )
         .await
@@ -621,7 +625,10 @@ async fn discovery_disk_cache_persists_candidates_across_restarts() {
         spellcheck: false,
     };
     let retries = AtomicUsize::new(2);
-    let hits1 = pool1.lookup(&q, opts, &retries).await.unwrap();
+    let hits1 = pool1
+        .lookup(&q, opts, &CallerEngines::default(), &retries)
+        .await
+        .unwrap();
     assert_eq!(hits1.len(), 1);
     assert_eq!(calls1.load(Ordering::Relaxed), 1);
     assert_eq!(pool1.engine_metrics()[0].requests, 1);
@@ -634,7 +641,10 @@ async fn discovery_disk_cache_persists_candidates_across_restarts() {
     })]);
     pool2.set_state_dir(Some(dir.clone()));
 
-    let hits2 = pool2.lookup(&q, opts, &retries).await.unwrap();
+    let hits2 = pool2
+        .lookup(&q, opts, &CallerEngines::default(), &retries)
+        .await
+        .unwrap();
     assert_eq!(hits2.len(), 1);
     assert_eq!(
         hits2[0].url.as_str(),

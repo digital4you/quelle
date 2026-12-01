@@ -16,7 +16,7 @@ use url::Url;
 
 mod providers;
 mod router;
-pub use providers::configure_engines;
+pub use providers::{CallerKeys, configure_engines};
 #[cfg(test)]
 use providers::{
     HtmlEngine as Kind, ddg_locale, extract_rfc_number, parse_arxiv_xml, parse_crossref_json,
@@ -106,7 +106,9 @@ pub enum DiscoveryMode {
     Fuse,
 }
 
-type CacheKey = (String, Language, SearchOptions);
+/// Query, language, options and the caller-keyed engine set. Caller engines
+/// change which engines answer, so their results are cached separately.
+type CacheKey = (String, Language, SearchOptions, String);
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,7 +138,12 @@ fn cache_key_string(key: &CacheKey) -> String {
         Language::It => "it",
         Language::En => "en",
     };
-    format!("{}|{}|{}|{}", key.0, lang, key.2.count, key.2.spellcheck)
+    let base = format!("{}|{}|{}|{}", key.0, lang, key.2.count, key.2.spellcheck);
+    if key.3.is_empty() {
+        base
+    } else {
+        format!("{base}|{}", key.3)
+    }
 }
 
 fn unix_now_secs() -> u64 {
@@ -183,6 +190,20 @@ struct Slot {
 }
 
 impl Slot {
+    fn new(engine: Box<dyn SearchEngine>) -> Self {
+        Self {
+            engine,
+            cooldown: Mutex::new(None),
+            next_request: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+            requests: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            empty: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            rate_limits: AtomicU64::new(0),
+            latency_ms_sum: AtomicU64::new(0),
+        }
+    }
+
     fn record_call(&self, elapsed: Duration, result: &Result<Vec<Candidate>, DiscoveryError>) {
         self.requests.fetch_add(1, Ordering::Relaxed);
         let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
@@ -262,8 +283,29 @@ impl Slot {
     }
 }
 
+/// Engines built from search credentials the caller sent with one request.
+/// They run alongside the configured engines and replace a configured engine
+/// of the same name. Their cooldown and pacing last only for the request, so
+/// a caller's rate limit never pauses the shared engines.
+#[derive(Default)]
+pub struct CallerEngines {
+    slots: Vec<Slot>,
+    /// Sorted engine names; empty when the caller sent no credentials.
+    signature: String,
+}
+
+impl CallerEngines {
+    fn replaces(&self, slot: &Slot) -> bool {
+        self.slots
+            .iter()
+            .any(|own| own.engine.name() == slot.engine.name())
+    }
+}
+
 pub struct EnginePool {
     slots: Vec<Slot>,
+    /// Builds engines from caller-supplied credentials. Absent in tests.
+    keyed: Option<providers::KeyedEngines>,
     mode: DiscoveryMode,
     next: AtomicUsize,
     cache: Mutex<HashMap<CacheKey, (Instant, Vec<Candidate>)>>,
@@ -281,20 +323,8 @@ impl EnginePool {
 
     fn with_mode(engines: Vec<Box<dyn SearchEngine>>, mode: DiscoveryMode) -> Self {
         Self {
-            slots: engines
-                .into_iter()
-                .map(|engine| Slot {
-                    engine,
-                    cooldown: Mutex::new(None),
-                    next_request: tokio::sync::Mutex::new(tokio::time::Instant::now()),
-                    requests: AtomicU64::new(0),
-                    hits: AtomicU64::new(0),
-                    empty: AtomicU64::new(0),
-                    errors: AtomicU64::new(0),
-                    rate_limits: AtomicU64::new(0),
-                    latency_ms_sum: AtomicU64::new(0),
-                })
-                .collect(),
+            slots: engines.into_iter().map(Slot::new).collect(),
+            keyed: None,
             mode,
             next: AtomicUsize::new(0),
             cache: Mutex::new(HashMap::new()),
@@ -313,6 +343,22 @@ impl EnginePool {
         if let Ok(mut guard) = self.disk_dir.lock() {
             *guard = dir;
         }
+    }
+
+    /// Checks the credentials a caller sent and builds request-scoped engines
+    /// from them. Call only after the request is authenticated.
+    pub fn caller_engines(&self, keys: CallerKeys) -> Result<CallerEngines, &'static str> {
+        let engines = match &self.keyed {
+            Some(keyed) => keyed.build(keys)?,
+            None if keys.is_empty() => vec![],
+            None => return Err("invalid_search_credentials"),
+        };
+        let mut names: Vec<_> = engines.iter().map(|engine| engine.name()).collect();
+        names.sort_unstable();
+        Ok(CallerEngines {
+            slots: engines.into_iter().map(Slot::new).collect(),
+            signature: names.join(","),
+        })
     }
 
     pub fn engine_metrics(&self) -> Vec<EngineMetricSnapshot> {
@@ -422,15 +468,22 @@ impl EnginePool {
         &self,
         query: &Query,
         options: SearchOptions,
+        caller: &CallerEngines,
         retries: &AtomicUsize,
     ) -> Result<Vec<Candidate>, DiscoveryError> {
-        let key = (query.text.clone(), query.language, options);
+        let key = (
+            query.text.clone(),
+            query.language,
+            options,
+            caller.signature.clone(),
+        );
         static FLIGHTS: std::sync::OnceLock<crate::cache::Cache<()>> = std::sync::OnceLock::new();
         let flight_key = serde_json::to_string(&(
             &query.text,
             query.language,
             options.count,
             options.spellcheck,
+            &caller.signature,
         ))
         .map_err(|_| DiscoveryError::Unavailable)?;
         let _flight = FLIGHTS
@@ -445,13 +498,26 @@ impl EnginePool {
             tracing::info!(stage = "discovery_cache", hit = true);
             return Ok(hits);
         }
-        if self.slots.is_empty() {
+        // Caller engines go first, so rotation tries the caller's own
+        // credentials before the shared engines.
+        let mut engines: Vec<&Slot> = caller.slots.iter().collect();
+        let shared: Vec<&Slot> = self.slots.iter().filter(|s| !caller.replaces(s)).collect();
+        let fuse = self.mode == DiscoveryMode::Fuse && engines.len() + shared.len() > 1;
+        let start = if fuse || shared.is_empty() {
+            0
+        } else {
+            self.next.fetch_add(1, Ordering::Relaxed) % shared.len()
+        };
+        engines.extend(&shared[start..]);
+        engines.extend(&shared[..start]);
+        if engines.is_empty() {
             return Err(DiscoveryError::NotConfigured);
         }
-        if self.mode == DiscoveryMode::Fuse && self.slots.len() > 1 {
-            return self.lookup_fused(key, query, options).await;
+        if fuse {
+            return self.lookup_fused(key, query, options, &engines).await;
         }
-        self.lookup_rotating(key, query, options, retries).await
+        self.lookup_rotating(key, query, options, &engines, retries)
+            .await
     }
 
     async fn lookup_rotating(
@@ -459,14 +525,14 @@ impl EnginePool {
         key: CacheKey,
         query: &Query,
         options: SearchOptions,
+        engines: &[&Slot],
         retries: &AtomicUsize,
     ) -> Result<Vec<Candidate>, DiscoveryError> {
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
         let mut attempted = false;
         let mut empty = false;
         let mut unavailable = false;
         let mut limited = Duration::ZERO;
-        for slot in self.slots[start..].iter().chain(&self.slots[..start]) {
+        for slot in engines {
             if !slot.engine.supports_query(query) {
                 continue;
             }
@@ -523,16 +589,16 @@ impl EnginePool {
         key: CacheKey,
         query: &Query,
         options: SearchOptions,
+        engines: &[&Slot],
     ) -> Result<Vec<Candidate>, DiscoveryError> {
-        let mut eligible: Vec<usize> = self
-            .slots
+        let mut eligible: Vec<usize> = engines
             .iter()
             .enumerate()
             .filter(|(_, slot)| slot.engine.supports_query(query))
             .map(|(idx, _)| idx)
             .collect();
         if eligible.is_empty() {
-            eligible = (0..self.slots.len()).collect();
+            eligible = (0..engines.len()).collect();
         }
 
         let mut empty = false;
@@ -542,7 +608,7 @@ impl EnginePool {
         let mut in_flight = FuturesUnordered::new();
 
         for idx in eligible {
-            let slot = &self.slots[idx];
+            let slot = engines[idx];
             if let Err(DiscoveryError::RateLimited(wait)) = slot.check_cooldown() {
                 limited = limited.max(wait);
                 continue;
@@ -583,7 +649,7 @@ impl EnginePool {
             let Some((idx, result)) = next_item else {
                 break;
             };
-            let slot = &self.slots[idx];
+            let slot = engines[idx];
             let was_primary = slot.engine.is_primary();
             if was_primary {
                 primary_in_flight = primary_in_flight.saturating_sub(1);

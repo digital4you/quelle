@@ -18,23 +18,42 @@ class QuelleError(RuntimeError):
         super().__init__(f"Quelle HTTP {status}: {body}")
 
 
+SEARCH_KEY_HEADERS = {
+    "brave": "X-Brave-Search-Api-Key",
+    "mojeek": "X-Mojeek-Api-Key",
+    "mwmbl": "X-Mwmbl-Api-Key",
+}
+
+
 class QuelleClient:
-    """Thin, stdlib-only client for all Quelle endpoints."""
+    """Thin, stdlib-only client for all Quelle endpoints.
+
+    ``search_keys`` maps engine names (``brave``, ``mojeek``, ``mwmbl``) to the
+    caller's own API keys, sent as headers with every request.
+    """
 
     def __init__(
         self,
         base_url: str | None = None,
         token: str | None = None,
         timeout: float = 120.0,
+        search_keys: dict[str, str] | None = None,
     ) -> None:
         self.base_url = (base_url or os.environ.get("QUELLE_URL") or "http://127.0.0.1:3000").rstrip("/")
         self.token = token or os.environ.get("QUELLE_API_KEY") or os.environ.get("QUELLE_TOKEN") or ""
         if not self.token:
             raise ValueError("QuelleClient requires a bearer token (token arg, QUELLE_API_KEY, or QUELLE_TOKEN)")
         self.timeout = timeout
+        self.search_key_headers: dict[str, str] = {}
+        for engine, key in (search_keys or {}).items():
+            if engine not in SEARCH_KEY_HEADERS:
+                raise ValueError(f"QuelleClient has no search key header for engine {engine!r}")
+            if key:
+                self.search_key_headers[SEARCH_KEY_HEADERS[engine]] = key
 
     def _headers(self, accept: str = "application/json") -> dict[str, str]:
         return {
+            **self.search_key_headers,
             "Authorization": f"Bearer {self.token}",
             "Content-Type": "application/json",
             "Accept": accept,

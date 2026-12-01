@@ -22,9 +22,23 @@ export type PageAction =
   | { type: "scroll"; direction?: "down" | "up"; pixels?: number; steps?: number }
   | { type: "press"; key: string };
 
+/** Search engine keys sent with every request; see "Caller-supplied search keys" in the README. */
+export interface SearchKeys {
+  brave?: string;
+  mojeek?: string;
+  mwmbl?: string;
+}
+
+const SEARCH_KEY_HEADERS: Record<keyof SearchKeys, string> = {
+  brave: "X-Brave-Search-Api-Key",
+  mojeek: "X-Mojeek-Api-Key",
+  mwmbl: "X-Mwmbl-Api-Key",
+};
+
 export interface QuelleClientOptions {
   baseUrl?: string;
   token: string;
+  searchKeys?: SearchKeys;
 }
 
 export class QuelleError extends Error {
@@ -41,6 +55,7 @@ export class QuelleError extends Error {
 export class QuelleClient {
   private readonly baseUrl: string;
   private readonly token: string;
+  private readonly searchKeyHeaders: Record<string, string>;
 
   constructor(options: QuelleClientOptions) {
     if (!options.token) {
@@ -48,10 +63,21 @@ export class QuelleClient {
     }
     this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:3000").replace(/\/+$/, "");
     this.token = options.token;
+    this.searchKeyHeaders = {};
+    for (const [engine, key] of Object.entries(options.searchKeys ?? {})) {
+      const header = SEARCH_KEY_HEADERS[engine as keyof SearchKeys];
+      if (!header) {
+        throw new Error(`QuelleClient: no search key header for engine "${engine}"`);
+      }
+      if (key) {
+        this.searchKeyHeaders[header] = key;
+      }
+    }
   }
 
   private headers(accept = "application/json"): Record<string, string> {
     return {
+      ...this.searchKeyHeaders,
       Authorization: `Bearer ${this.token}`,
       "Content-Type": "application/json",
       Accept: accept,

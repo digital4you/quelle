@@ -14,7 +14,8 @@ use url::Url;
 use crate::{
     Failure,
     discovery::{
-        Candidate, DiscoveryError, EnginePool, Language, Query, RESULTS_PER_QUERY, SearchOptions,
+        CallerEngines, Candidate, DiscoveryError, EnginePool, Language, Query, RESULTS_PER_QUERY,
+        SearchOptions,
     },
     model::{Message, Model},
     pages::{self, Source},
@@ -289,6 +290,7 @@ impl Search {
     async fn gather(
         &self,
         request: &Request,
+        caller: &CallerEngines,
         diagnostics: &mut Diagnostics,
     ) -> Result<Gathered, Failure> {
         let budget = request.optimization_mode.budget();
@@ -405,6 +407,7 @@ impl Search {
                     count: RESULTS_PER_QUERY,
                     spellcheck: true,
                 },
+                caller,
             )
             .await;
         diagnostics.search_ms = millis(discovery_started);
@@ -472,6 +475,7 @@ impl Search {
     pub async fn prepare(
         &self,
         request: &Request,
+        caller: &CallerEngines,
         diagnostics: &mut Diagnostics,
     ) -> Result<Prepared, Failure> {
         let Gathered {
@@ -479,7 +483,7 @@ impl Search {
             latest,
             resolved_question,
             writer_tokens,
-        } = self.gather(request, diagnostics).await?;
+        } = self.gather(request, caller, diagnostics).await?;
         let model = self.model.as_ref().ok_or(Failure::ModelNotConfigured)?;
         let context = request.context.as_ref();
 
@@ -646,12 +650,13 @@ impl Search {
         &self,
         queries: &[Query],
         options: SearchOptions,
+        caller: &CallerEngines,
     ) -> (Vec<Candidate>, Option<Failure>, usize) {
         const MAX_ATTEMPTS: usize = 6;
         let retries = AtomicUsize::new(MAX_ATTEMPTS.saturating_sub(queries.len()));
         let jobs = queries
             .iter()
-            .map(|query| self.engines.lookup(query, options, &retries))
+            .map(|query| self.engines.lookup(query, options, caller, &retries))
             .collect::<Vec<_>>();
         let results = stream::iter(jobs).buffered(3).collect::<Vec<_>>().await;
         let failed = results.iter().filter(|result| result.is_err()).count();

@@ -37,7 +37,7 @@ use tokio::{net::TcpListener, sync::Semaphore, time::Instant};
 use url::Url;
 
 use crate::{
-    discovery::configure_engines,
+    discovery::{CallerKeys, configure_engines},
     model::Model,
     pages::Source,
     search::{Diagnostics, Search},
@@ -214,9 +214,14 @@ async fn admit<T: DeserializeOwned>(
 async fn answer(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let started = Instant::now();
     let deadline = started + REQUEST_TIMEOUT;
+    let keys = CallerKeys::read(req.headers());
     let (permit, request) = match admit(&app, req, search::Request::validate).await {
         Ok(admitted) => admitted,
         Err(response) => return response,
+    };
+    let caller = match app.search.engines.caller_engines(keys) {
+        Ok(caller) => caller,
+        Err(code) => return problem(StatusCode::BAD_REQUEST, code),
     };
     // Answers need the model; refuse after authentication and before any
     // search call.
@@ -234,7 +239,7 @@ async fn answer(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         let stream = async_stream::stream! {
             let _permit = permit;
             let mut diagnostics = Diagnostics::default();
-            let ready = tokio::time::timeout_at(deadline, app.search.prepare(&request, &mut diagnostics)).await.unwrap_or(Err(Failure::Deadline));
+            let ready = tokio::time::timeout_at(deadline, app.search.prepare(&request, &caller, &mut diagnostics)).await.unwrap_or(Err(Failure::Deadline));
             let outcome = match ready {
                 Ok(ready) => {
                     yield event(json!({"type": "sources", "data": ready.sources}));
@@ -261,7 +266,10 @@ async fn answer(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let _permit = permit;
     let mut diagnostics = Diagnostics::default();
     let result = tokio::time::timeout_at(deadline, async {
-        let ready = app.search.prepare(&request, &mut diagnostics).await?;
+        let ready = app
+            .search
+            .prepare(&request, &caller, &mut diagnostics)
+            .await?;
         let message = app.search.write(&ready, &mut diagnostics).await?;
         Ok((message, ready.sources))
     })

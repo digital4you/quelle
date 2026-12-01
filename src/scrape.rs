@@ -25,7 +25,7 @@ use url::Url;
 
 use crate::{
     App, Failure, REQUEST_TIMEOUT, admit,
-    discovery::{Language, Query, RESULTS_PER_QUERY, SearchOptions},
+    discovery::{CallerEngines, CallerKeys, Language, Query, RESULTS_PER_QUERY, SearchOptions},
     model::Message,
     pages::{self, ExtractOptions, OutputFormat, RenderMode, ScrapeOptions, ScrapedPage},
     privacy, problem,
@@ -175,9 +175,14 @@ async fn scrape_stream_one(
 
 pub async fn scrape_handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let keys = CallerKeys::read(req.headers());
     let (permit, input) = match admit(&app, req, ScrapeInput::valid).await {
         Ok(admitted) => admitted,
         Err(response) => return response,
+    };
+    let caller = match app.search.engines.caller_engines(keys) {
+        Ok(caller) => caller,
+        Err(code) => return problem(StatusCode::BAD_REQUEST, code),
     };
 
     let options = ScrapeOptions {
@@ -229,7 +234,15 @@ pub async fn scrape_handle(State(app): State<Arc<App>>, req: Request<Body>) -> R
     }
 
     // Batch URLs or Search -> Scrape mode
-    let urls = match resolve_urls(&app, input.urls, input.query, input.language, input.limit).await
+    let urls = match resolve_urls(
+        &app,
+        input.urls,
+        input.query,
+        input.language,
+        input.limit,
+        &caller,
+    )
+    .await
     {
         Ok(u) => u,
         Err(resp) => return resp,
@@ -375,9 +388,14 @@ impl ExtractInput {
 
 pub async fn extract_handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let keys = CallerKeys::read(req.headers());
     let (_permit, input) = match admit(&app, req, ExtractInput::valid).await {
         Ok(admitted) => admitted,
         Err(response) => return response,
+    };
+    let caller = match app.search.engines.caller_engines(keys) {
+        Ok(caller) => caller,
+        Err(code) => return problem(StatusCode::BAD_REQUEST, code),
     };
 
     let Some(model) = app.search.model.as_ref() else {
@@ -396,6 +414,7 @@ pub async fn extract_handle(State(app): State<Arc<App>>, req: Request<Body>) -> 
             input.query,
             input.language,
             input.limit.or(Some(5)),
+            &caller,
         )
         .await
         {
@@ -579,6 +598,7 @@ async fn resolve_urls(
     query: Option<String>,
     language: Option<Language>,
     limit: Option<usize>,
+    caller: &CallerEngines,
 ) -> Result<Vec<Url>, Response> {
     let raw = if let Some(urls) = urls {
         urls
@@ -607,6 +627,7 @@ async fn resolve_urls(
                     count,
                     spellcheck: false,
                 },
+                caller,
             )
             .await;
         if let Some(failure) = failure {

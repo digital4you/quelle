@@ -19,7 +19,7 @@ use url::Url;
 
 use crate::{
     App, Failure, REQUEST_TIMEOUT, admit,
-    discovery::{Language, Query, RESULTS_PER_QUERY, SearchOptions},
+    discovery::{CallerKeys, Language, Query, RESULTS_PER_QUERY, SearchOptions},
     pages, politeness, privacy, problem,
     rerank::Strategy,
     search::query_language,
@@ -488,9 +488,14 @@ async fn fetch_stream_one(
 pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let started = Instant::now();
     let deadline = started + REQUEST_TIMEOUT;
+    let keys = CallerKeys::read(req.headers());
     let (permit, input) = match admit(&app, req, Input::valid).await {
         Ok(admitted) => admitted,
         Err(response) => return response,
+    };
+    let caller = match app.search.engines.caller_engines(keys) {
+        Ok(caller) => caller,
+        Err(code) => return problem(StatusCode::BAD_REQUEST, code),
     };
     let limit = input.limit();
     let extras = input.extras();
@@ -547,6 +552,7 @@ pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response
                         count: candidate_limit.unwrap_or(RESULTS_PER_QUERY),
                         spellcheck: false,
                     },
+                    &caller,
                 )
                 .await;
             if let Some(failure) = failure {
@@ -676,6 +682,7 @@ pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response
                         count: RESULTS_PER_QUERY,
                         spellcheck: false,
                     },
+                    &caller,
                 )
                 .await;
             output.diagnostics.follow_up_error = failure.map(|f| f.code());

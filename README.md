@@ -185,7 +185,7 @@ Run `quelle mcp` to expose Quelle over Model Context Protocol stdio JSON-RPC 2.0
 }
 ```
 
-Zero-dependency clients are included in `clients/python/quelle.py` (stdlib `urllib`) and `clients/typescript/quelle.ts` (`fetch` + SSE async generators).
+Zero-dependency clients are included in `clients/python/quelle.py` (stdlib `urllib`) and `clients/typescript/quelle.ts` (`fetch` + SSE async generators). Both accept caller search keys (`search_keys={"brave": ...}` in Python, `searchKeys: { brave: ... }` in TypeScript) and send them as the headers above.
 
 ### Page extraction
 
@@ -195,13 +195,34 @@ Zero-dependency clients are included in `clients/python/quelle.py` (stdlib `urll
 
 The output limit for `/api/content` is 2 MiB of UTF-8 text per source. `metadata.truncated` flags a byte or PDF page limit reached during extraction. A site can still require scrolling, pagination or a click to reveal additional content.
 
+### Caller-supplied search keys
+
+A caller can bring its own key for a keyed search engine by sending it as a request header. This works on every endpoint that searches: `/api/answer`, `/api/content`, `/api/scrape` and `/api/extract`.
+
+| Header | Engine |
+| --- | --- |
+| `X-Brave-Search-Api-Key` | `brave` |
+| `X-Mojeek-Api-Key` | `mojeek` |
+| `X-Mwmbl-Api-Key` | `mwmbl` (identified access) |
+
+```sh
+curl -sS http://127.0.0.1:3000/api/content \
+  -H "Authorization: Bearer $QUELLE_TOKEN" -H 'Content-Type: application/json' \
+  -H "X-Brave-Search-Api-Key: $BRAVE_SEARCH_API_KEY" \
+  --data '{"query":"IANA example domains","limit":3}'
+```
+
+For that request, each supplied key adds its engine to the configured engines, or replaces the server's own credential when the operator already enabled that engine. In `fuse` mode the engines run in parallel as usual; in `rotate` mode Quelle tries caller engines first and falls back to the configured ones. This also works with `QUELLE_SEARCH_ENGINES=none`, which then means "search only with caller keys". The endpoint stays operator-controlled (`BRAVE_SEARCH_URL`, `MOJEEK_SEARCH_URL`); the caller supplies only the key.
+
+A rate limit on a caller key puts only that request's engine into cooldown and never pauses the shared engines. Results are cached for 15 minutes per query and per set of caller-keyed engines, so another request with the same query and the same engines can be answered from the cache without calling the provider again. Keys must be 1–256 printable, non-space ASCII characters, may appear once per engine, and must differ from `QUELLE_TOKEN` and `QUELLE_MODEL_API_KEY`. Otherwise Quelle returns `400 invalid_search_credentials` after authenticating the request. Engine metrics in `/api/status` cover only the configured engines.
+
 ### Search privacy and errors
 
 Before sending a query to any engine, Quelle filters identifiers such as email addresses, phone numbers, IBANs and credentials. A query reduced to fragments can return `422 query_withheld`. The same filtered query goes to each fallback. Region and safe-search controls depend on the engine. In answer mode the configured model receives the question and supplied conversation context.
 
 Quelle checks page destinations on every redirect and restricts page and browser requests to public addresses: private, loopback, link-local, shared (CGNAT), documentation, multicast and other reserved IPv4 and IPv6 ranges are refused. Host names are resolved as absolute names, so resolver search domains such as Kubernetes' `<namespace>.svc.cluster.local` do not apply, and the checked addresses are the ones connected to. Diagnostics contain stage timings and counts. Rendering logs include the host name of the page.
 
-Common HTTP errors include `400 invalid_search_request` for invalid input, `401 backend_authentication_required` for a missing or incorrect bearer token, `503 search_capacity` when all request slots are busy, and `503 discovery_rate_limited` when every attempted engine is rate-limited or cooling down. Upstream outages can return `502 discovery_unavailable`. The JSON response includes a machine-readable `error` field.
+Common HTTP errors include `400 invalid_search_request` for invalid input, `400 invalid_search_credentials` for a malformed [caller search key](#caller-supplied-search-keys), `401 backend_authentication_required` for a missing or incorrect bearer token, `503 search_capacity` when all request slots are busy, and `503 discovery_rate_limited` when every attempted engine is rate-limited or cooling down. Upstream outages can return `502 discovery_unavailable`. The JSON response includes a machine-readable `error` field.
 
 ## Configuration
 
@@ -213,15 +234,15 @@ Common HTTP errors include `400 invalid_search_request` for invalid input, `401 
 
 ### Search engines
 
-Set `QUELLE_SEARCH_ENGINES` to a comma-separated list of engines. With the variable unset, Quelle uses `brave` when `BRAVE_SEARCH_API_KEY` is present, and otherwise defaults to keyless parallel meta-search (`duckduckgo,mwmbl,wikipedia,stackexchange,hackernews`). Use `none` to disable discovery and read supplied URLs directly. Requests requiring discovery then return `503 discovery_not_configured`.
+Set `QUELLE_SEARCH_ENGINES` to a comma-separated list of engines. With the variable unset, Quelle uses `brave` when `BRAVE_SEARCH_API_KEY` is present, and otherwise defaults to keyless parallel meta-search (`duckduckgo,mwmbl,wikipedia,stackexchange,hackernews`). Use `none` to disable the server's own engines and read supplied URLs directly. Requests requiring discovery then return `503 discovery_not_configured`, unless they bring a [caller search key](#caller-supplied-search-keys).
 
 | Engine | What it searches | Credential |
 | --- | --- | --- |
-| `brave` | Brave Web Search API | `BRAVE_SEARCH_API_KEY` required |
+| `brave` | Brave Web Search API | `BRAVE_SEARCH_API_KEY` required, or per request via `X-Brave-Search-Api-Key` |
 | `duckduckgo` | DuckDuckGo HTML web results (with locale `kl=` and desktop headers) | None |
 | `bing` | Bing web results, parsed from the result page. Not enabled by default; check Bing's terms of use before enabling it. | None |
-| `mwmbl` | Mwmbl open web index (JSON API) | Anonymous or optional `MWMBL_API_KEY` |
-| `mojeek` | Mojeek web index (JSON API) | `MOJEEK_API_KEY` required |
+| `mwmbl` | Mwmbl open web index (JSON API) | Anonymous or optional `MWMBL_API_KEY` / `X-Mwmbl-Api-Key` |
+| `mojeek` | Mojeek web index (JSON API) | `MOJEEK_API_KEY` required, or per request via `X-Mojeek-Api-Key` |
 | `wikipedia` | Wikipedia articles in the query language (`de`, `fr`, `it`, or `en`) | None |
 | `stackexchange` | Stack Overflow Q&A (official Stack Exchange v2.3 API; alias `stackoverflow`) | None |
 | `hackernews` | Primary tech articles & discussions via Hacker News Algolia API (alias `hn`) | None |
