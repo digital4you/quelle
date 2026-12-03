@@ -305,7 +305,7 @@ pub struct Metadata {
     pub title: String,
     pub url: Url,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub retrieval: Option<&'static str>,
+    pub retrieval: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pages_read: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1236,6 +1236,7 @@ pub enum OutputFormat {
 #[derive(Clone, Debug)]
 pub struct ScrapeOptions {
     pub formats: Vec<OutputFormat>,
+    pub crawl_snapshot: bool,
     pub extract: ExtractOptions,
     pub render: RenderMode,
     pub wait_for_ms: Option<u64>,
@@ -1253,6 +1254,7 @@ impl Default for ScrapeOptions {
     fn default() -> Self {
         Self {
             formats: vec![OutputFormat::Markdown],
+            crawl_snapshot: false,
             extract: ExtractOptions::default(),
             render: RenderMode::Auto,
             wait_for_ms: None,
@@ -1268,9 +1270,12 @@ impl Default for ScrapeOptions {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScrapedPage {
+    /// Undistilled evidence used for crawl hashes and section diffs.
+    #[serde(skip)]
+    pub(crate) crawl_markdown: Option<String>,
     pub url: Url,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_url: Option<Url>,
@@ -1297,7 +1302,7 @@ pub struct ScrapedPage {
     pub diff: Option<crate::crawl::SectionDiff>,
     pub metadata: PageMeta,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub retrieval: Option<&'static str>,
+    pub retrieval: Option<String>,
     pub truncated: bool,
 }
 
@@ -1350,6 +1355,7 @@ pub async fn fetch_rich(
     }
     let opts = ScrapeOptions {
         formats,
+        crawl_snapshot: false,
         extract: ExtractOptions::default(),
         render: RenderMode::Auto,
         wait_for_ms: None,
@@ -1446,7 +1452,7 @@ async fn fetch_uncached(
                     .await?
                 }
             };
-            source.metadata.retrieval = Some(out.retrieval);
+            source.metadata.retrieval = Some(out.retrieval.to_owned());
             source.mark_truncated(out.truncated);
             Ok::<_, PageError>((source, out.tier))
         };
@@ -1570,8 +1576,9 @@ pub async fn scrape(
                                  raw_text: String,
                                  links: Option<Vec<Url>>,
                                  meta: PageMeta,
-                                 retrieval: Option<&'static str>,
+                                 retrieval: Option<&str>,
                                  truncated: bool| {
+            let crawl_markdown = options.crawl_snapshot.then(|| raw_md.clone());
             let needs_chunking =
                 want_chunks || options.max_tokens.is_some() || options.focus_query.is_some();
             let (final_md, out_chunks) = if needs_chunking {
@@ -1600,6 +1607,7 @@ pub async fn scrape(
                 (want_md.then_some(raw_md), None)
             };
             ScrapedPage {
+                crawl_markdown,
                 requested_url: (url != requested).then_some(requested),
                 url,
                 title,
@@ -1614,7 +1622,7 @@ pub async fn scrape(
                 change_status: None,
                 diff: None,
                 metadata: meta,
-                retrieval,
+                retrieval: retrieval.map(str::to_owned),
                 truncated,
             }
         };
@@ -1726,7 +1734,7 @@ pub async fn scrape(
                     src.content,
                     want_links.then(Vec::new),
                     meta,
-                    src.metadata.retrieval.or(Some("pdf")),
+                    src.metadata.retrieval.as_deref().or(Some("pdf")),
                     src.metadata.truncated.unwrap_or(false),
                 ));
             }
@@ -1871,11 +1879,14 @@ pub async fn scrape(
                 Ok(page)
             }
             Ok(page) if has_script => {
-                let primary_len = page
-                    .markdown
-                    .as_deref()
-                    .or(page.text.as_deref())
-                    .map_or(0, |s| s.chars().count());
+                let content_len = |p: &ScrapedPage| {
+                    p.crawl_markdown
+                        .as_deref()
+                        .or(p.markdown.as_deref())
+                        .or(p.text.as_deref())
+                        .map_or(0, |s| s.chars().count())
+                };
+                let primary_len = content_len(&page);
                 if primary_len < THIN_PAGE {
                     let mut stop = deadline - Duration::from_millis(150);
                     if primary_len >= 300 {
@@ -1883,15 +1894,9 @@ pub async fn scrape(
                     }
                     if let Ok(Ok((better, _))) =
                         tokio::time::timeout_at(stop, render_to_page(url, primary_len + 120)).await
+                        && content_len(&better) > primary_len
                     {
-                        let better_len = better
-                            .markdown
-                            .as_deref()
-                            .or(better.text.as_deref())
-                            .map_or(0, |s| s.chars().count());
-                        if better_len > primary_len {
-                            return Ok(better);
-                        }
+                        return Ok(better);
                     }
                 }
                 Ok(page)
@@ -1925,6 +1930,7 @@ async fn build_scraped_html(
     let max_tokens = options.max_tokens;
     let chunk_tokens = options.chunk_tokens;
     let focus_query = options.focus_query.clone();
+    let crawl_snapshot = options.crawl_snapshot;
     let rendered = matches!(retrieval, Some("rendered" | "chromium" | "sidecar"));
     tokio::task::spawn_blocking(move || {
         let decoded = decode_bytes(&bytes, content_type.as_deref());
@@ -1965,8 +1971,9 @@ async fn build_scraped_html(
         }
 
         let needs_chunking = want_chunks || max_tokens.is_some() || focus_query.is_some();
-        let raw_md = (want_md || needs_chunking)
+        let raw_md = (want_md || needs_chunking || crawl_snapshot)
             .then(|| markdown::html_to_markdown(&document, &url, &extract_opts, FULL_TEXT_BYTES));
+        let crawl_markdown = if crawl_snapshot { raw_md.clone() } else { None };
         let structured_data =
             want_structured.then(|| structured::extract_structured(&document, &url, &extract_opts));
 
@@ -2030,6 +2037,7 @@ async fn build_scraped_html(
         }
 
         Ok(ScrapedPage {
+            crawl_markdown,
             requested_url: (url != requested).then_some(requested),
             url,
             title,
@@ -2044,7 +2052,7 @@ async fn build_scraped_html(
             change_status: None,
             diff: None,
             metadata: meta,
-            retrieval,
+            retrieval: retrieval.map(str::to_owned),
             truncated: cut,
         })
     })
@@ -2566,7 +2574,7 @@ fn convert(
     let Some(relevance) = relevance else {
         let title = pdf_name(&url);
         let mut source = Source::full(url, title, &markdown)?;
-        source.metadata.retrieval = Some("document");
+        source.metadata.retrieval = Some("document".to_owned());
         return Ok(source);
     };
     let passages = markdown_passages(&markdown);
@@ -2576,7 +2584,7 @@ fn convert(
         .find(|p| p.split_whitespace().count() >= 3 && p.chars().count() >= 16)
         .map_or_else(|| pdf_name(&url), |p| shorten(p, 160));
     let mut source = source(url, title, passages.into_iter(), &relevance)?;
-    source.metadata.retrieval = Some("document");
+    source.metadata.retrieval = Some("document".to_owned());
     Ok(source)
 }
 
@@ -2764,12 +2772,12 @@ fn text_source(
     let title = first_markdown_heading(&text).unwrap_or_else(|| pdf_name(&url));
     let Some(relevance) = relevance else {
         let mut src = Source::full(url, title, &text)?;
-        src.metadata.retrieval = Some(retrieval);
+        src.metadata.retrieval = Some(retrieval.to_owned());
         return Ok(src);
     };
     let passages = markdown_passages(&text);
     let mut src = source(url, title, passages.into_iter(), relevance)?;
-    src.metadata.retrieval = Some(retrieval);
+    src.metadata.retrieval = Some(retrieval.to_owned());
     Ok(src)
 }
 
@@ -3016,7 +3024,8 @@ async fn pdf(
             let mut source =
                 Source::full(url, title, &prefix).map_err(|_| PageError::NoTextLayer)?;
             source.mark_truncated(cut || page_text.next().is_some());
-            source.metadata.retrieval = Some(if used_layout { "pdf-layout" } else { "pdf" });
+            source.metadata.retrieval =
+                Some(if used_layout { "pdf-layout" } else { "pdf" }.to_owned());
             source.metadata.pages_read = Some(pages.min(page_cap));
             return Ok(source);
         };
@@ -3032,7 +3041,7 @@ async fn pdf(
             .find(|p| p.split_whitespace().count() >= 3 && p.chars().count() >= 16)
             .map_or_else(|| pdf_name(&url), |p| shorten(p, 160));
         let mut source = source(url, title, passages.into_iter(), &relevance)?;
-        source.metadata.retrieval = Some("pdf");
+        source.metadata.retrieval = Some("pdf".to_owned());
         source.metadata.pages_read = Some(pages.min(page_cap));
         Ok(source)
     })

@@ -784,7 +784,7 @@ fn canonical_fusion_key(url: &Url) -> String {
         .strip_prefix("https://")
         .or_else(|| key.strip_prefix("http://"))
         .unwrap_or(&key);
-    key.trim_end_matches('/').to_ascii_lowercase()
+    key.to_owned()
 }
 
 #[cfg(test)]

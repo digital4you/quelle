@@ -5,7 +5,7 @@ use std::{collections::HashSet, sync::LazyLock};
 
 use ego_tree::{NodeId, iter::Edge};
 use scraper::{ElementRef, Html, Selector};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::{clean, markdown::ExtractOptions};
@@ -16,7 +16,7 @@ const MAX_TABLE_ROWS: usize = 500;
 const MAX_JSON_LD_BLOCKS: usize = 16;
 const MAX_JSON_LD_BYTES: usize = 256 * 1024;
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StructuredData {
     pub outline: Vec<HeadingEntry>,
@@ -24,7 +24,7 @@ pub struct StructuredData {
     pub json_ld: Vec<serde_json::Value>,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HeadingEntry {
     pub level: u8,
@@ -34,7 +34,7 @@ pub struct HeadingEntry {
     pub url: Url,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct StructuredTable {
     #[serde(skip_serializing_if = "Option::is_none")]

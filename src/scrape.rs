@@ -186,6 +186,7 @@ pub async fn scrape_handle(State(app): State<Arc<App>>, req: Request<Body>) -> R
     };
 
     let options = ScrapeOptions {
+        crawl_snapshot: false,
         formats: input
             .formats
             .clone()
@@ -408,12 +409,13 @@ pub async fn extract_handle(State(app): State<Arc<App>>, req: Request<Body>) -> 
     let urls = if let Some(u) = input.url {
         vec![u]
     } else {
+        let limit = input.limit.or_else(|| input.query.as_ref().map(|_| 5));
         match resolve_urls(
             &app,
             input.urls,
             input.query,
             input.language,
-            input.limit.or(Some(5)),
+            limit,
             &caller,
         )
         .await
@@ -476,50 +478,42 @@ pub async fn extract_handle(State(app): State<Arc<App>>, req: Request<Body>) -> 
             .map(|p| format!("\n\nExtraction instructions:\n{p}"))
             .unwrap_or_default()
     );
-    let messages = Message::exchange(system, json!({ "pages": sources_payload }));
-    let schema_check = input.schema.clone();
+    let mut messages = Message::exchange(system, json!({ "pages": sources_payload }));
     let schema_arg = input.schema.map(|s| ("extraction", s));
-
-    let first = tokio::time::timeout_at(
-        deadline,
-        model.complete(&messages, 2048, schema_arg.clone()),
-    )
-    .await
-    .unwrap_or(Err(Failure::Deadline));
-
-    let raw = match first {
-        Ok(raw) => raw,
-        Err(failure) => return problem(failure.status(), failure.code()),
-    };
-
-    let mut parsed_data = serde_json::from_str::<Value>(&raw);
-    if let Some(ref schema) = schema_check {
-        let validation_err = match &parsed_data {
-            Ok(val) => validate_json_schema(val, schema).err(),
-            Err(e) => Some(format!("invalid JSON: {e}")),
+    let mut retried = false;
+    let data = loop {
+        let result = tokio::time::timeout_at(
+            deadline,
+            model.complete(&messages, 2048, schema_arg.clone()),
+        )
+        .await
+        .unwrap_or(Err(Failure::Deadline));
+        let raw = match result {
+            Ok(raw) => raw,
+            Err(failure) => return problem(failure.status(), failure.code()),
         };
-        if let Some(err_msg) = validation_err
-            && Instant::now() + Duration::from_secs(3) < deadline
-        {
-            let retry_messages = Message::corrected(
-                &messages,
-                &format!(
-                    "Your previous output failed JSON schema validation ({err_msg}). \
-                     Return ONLY valid JSON strictly matching the requested schema."
-                ),
-            );
-            if let Ok(Ok(retry_raw)) =
-                tokio::time::timeout_at(deadline, model.complete(&retry_messages, 2048, schema_arg))
-                    .await
-                && let Ok(retry_val) = serde_json::from_str::<Value>(&retry_raw)
-                && validate_json_schema(&retry_val, schema).is_ok()
-            {
-                parsed_data = Ok(retry_val);
+        let parsed = serde_json::from_str::<Value>(&raw)
+            .map_err(|e| e.to_string())
+            .and_then(|value| {
+                if let Some((_, schema)) = &schema_arg {
+                    validate_json_schema(&value, schema)?;
+                }
+                Ok(value)
+            });
+        match parsed {
+            Ok(value) => break value,
+            Err(err) if !retried && Instant::now() + Duration::from_secs(3) < deadline => {
+                retried = true;
+                messages = Message::corrected(
+                    &messages,
+                    &format!(
+                        "Your previous output failed validation ({err}). Return valid JSON matching the extraction request."
+                    ),
+                );
             }
+            Err(_) => return problem(StatusCode::BAD_GATEWAY, "invalid_extraction_output"),
         }
-    }
-
-    let data = parsed_data.unwrap_or(Value::String(raw));
+    };
     let sources: Vec<Url> = pages_data.into_iter().map(|p| p.url).collect();
     Json(json!({
         "data": data,

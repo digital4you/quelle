@@ -445,9 +445,9 @@ impl Extraction {
         }
         let doc_chunks: Vec<Vec<pages::chunks::Chunk>> = self
             .sources
-            .iter()
+            .iter_mut()
             .map(|doc| {
-                doc.chunks.clone().unwrap_or_else(|| {
+                doc.chunks.take().unwrap_or_else(|| {
                     pages::chunks::chunk_markdown(
                         &doc.source.content,
                         &doc.source.metadata.url,
@@ -569,7 +569,7 @@ pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response
         }
     };
 
-    if streaming {
+    if streaming && total_max_tokens.is_none() {
         let stream = async_stream::stream! {
             let _permit = permit;
             let mut diag = output.diagnostics;
@@ -640,95 +640,117 @@ pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response
             .into_response();
     }
 
-    let _permit = permit;
-    let mut attempted = HashSet::new();
-    let mut evidence = selection::EvidenceSet::default();
-    output
-        .read(
-            &app,
-            urls,
-            limit,
-            deadline,
-            &extras,
-            is_search,
-            &mut attempted,
-            &mut evidence,
-        )
-        .await;
-    let missing: Vec<_> = preferred
-        .iter()
-        .filter(|domain| {
-            !output.sources.iter().any(|d| {
-                selection::matches_domain(&d.source.metadata.url, std::slice::from_ref(domain))
+    let collect = async move {
+        let mut attempted = HashSet::new();
+        let mut evidence = selection::EvidenceSet::default();
+        output
+            .read(
+                &app,
+                urls,
+                limit,
+                deadline,
+                &extras,
+                is_search,
+                &mut attempted,
+                &mut evidence,
+            )
+            .await;
+        let missing: Vec<_> = preferred
+            .iter()
+            .filter(|domain| {
+                !output.sources.iter().any(|d| {
+                    selection::matches_domain(&d.source.metadata.url, std::slice::from_ref(domain))
+                })
             })
-        })
-        .cloned()
-        .collect();
-    if let Some(original) = followup
-        && let Some(text) = selection::followup(&original.text, &missing)
-        && Instant::now() < deadline
-    {
-        let query = Query {
-            text,
-            language: original.language,
-        };
-        output.diagnostics.follow_up = true;
-        let follow = async {
-            let (hits, failure, _) = app
-                .search
-                .discover(
-                    std::slice::from_ref(&query),
-                    SearchOptions {
-                        count: RESULTS_PER_QUERY,
-                        spellcheck: false,
-                    },
-                    &caller,
-                )
-                .await;
-            output.diagnostics.follow_up_error = failure.map(|f| f.code());
-            let ranked_at = Instant::now();
-            let (hits, fallback) = app
-                .search
-                .rank_candidates(&query.text, query.language, hits, &preferred, strategy)
-                .await;
-            output.diagnostics.ranking_ms += ranked_at.elapsed().as_millis() as u64;
-            output.diagnostics.ranking_fallback = output.diagnostics.ranking_fallback.or(fallback);
-            let urls = hits
-                .into_iter()
-                .filter(|h| selection::matches_domain(&h.url, &missing))
-                .map(|h| h.url)
-                .collect();
-            let before = output.sources.len();
-            output
-                .read(
-                    &app,
-                    urls,
-                    before + 1,
-                    deadline,
-                    &extras,
-                    true,
-                    &mut attempted,
-                    &mut evidence,
-                )
-                .await;
-            if output.sources.len() > limit {
-                let primary = output.sources.pop().unwrap();
-                output.sources.pop();
-                output.sources.push(primary);
+            .cloned()
+            .collect();
+        if let Some(original) = followup
+            && let Some(text) = selection::followup(&original.text, &missing)
+            && Instant::now() < deadline
+        {
+            let query = Query {
+                text,
+                language: original.language,
+            };
+            output.diagnostics.follow_up = true;
+            let follow = async {
+                let (hits, failure, _) = app
+                    .search
+                    .discover(
+                        std::slice::from_ref(&query),
+                        SearchOptions {
+                            count: RESULTS_PER_QUERY,
+                            spellcheck: false,
+                        },
+                        &caller,
+                    )
+                    .await;
+                output.diagnostics.follow_up_error = failure.map(|f| f.code());
+                let ranked_at = Instant::now();
+                let (hits, fallback) = app
+                    .search
+                    .rank_candidates(&query.text, query.language, hits, &preferred, strategy)
+                    .await;
+                output.diagnostics.ranking_ms += ranked_at.elapsed().as_millis() as u64;
+                output.diagnostics.ranking_fallback =
+                    output.diagnostics.ranking_fallback.or(fallback);
+                let urls = hits
+                    .into_iter()
+                    .filter(|h| selection::matches_domain(&h.url, &missing))
+                    .map(|h| h.url)
+                    .collect();
+                let before = output.sources.len();
+                output
+                    .read(
+                        &app,
+                        urls,
+                        before + 1,
+                        deadline,
+                        &extras,
+                        true,
+                        &mut attempted,
+                        &mut evidence,
+                    )
+                    .await;
+                if output.sources.len() > limit {
+                    let primary = output.sources.pop().unwrap();
+                    output.sources.pop();
+                    output.sources.push(primary);
+                }
+            };
+            if tokio::time::timeout_at(deadline, follow).await.is_err() {
+                output.diagnostics.follow_up_error = Some("timeout");
             }
+        }
+        if let Some(budget) = total_max_tokens {
+            output.apply_global_budget(budget, extras.focus_query.as_deref(), keep_chunks);
+        } else if !keep_chunks {
+            for doc in &mut output.sources {
+                doc.chunks = None;
+            }
+        }
+        output.diagnostics.total_ms = started.elapsed().as_millis() as u64;
+        output
+    };
+    if streaming {
+        // Global ranking and cross-source deduplication need the complete batch.
+        let stream = async_stream::stream! {
+            let _permit = permit;
+            let output = collect.await;
+            for doc in output.sources {
+                yield sse_event(json!({ "type": "source", "data": doc }));
+            }
+            for error in output.errors {
+                yield sse_event(json!({ "type": "error", "data": error }));
+            }
+            yield sse_event(json!({ "type": "done", "diagnostics": output.diagnostics }));
         };
-        if tokio::time::timeout_at(deadline, follow).await.is_err() {
-            output.diagnostics.follow_up_error = Some("timeout");
-        }
+        return Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+            .into_response();
     }
-    if let Some(budget) = total_max_tokens {
-        output.apply_global_budget(budget, extras.focus_query.as_deref(), keep_chunks);
-    } else if !keep_chunks {
-        for doc in &mut output.sources {
-            doc.chunks = None;
-        }
-    }
-    output.diagnostics.total_ms = started.elapsed().as_millis() as u64;
+    let _permit = permit;
+    let mut output = collect.await;
     let status = if output.sources.is_empty() {
         output.error = Some("no_readable_sources");
         StatusCode::UNPROCESSABLE_ENTITY

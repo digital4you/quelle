@@ -1,6 +1,23 @@
 use super::*;
 use std::sync::Arc;
 
+#[test]
+fn fusion_preserves_case_sensitive_resource_identifiers() {
+    let key = |s| canonical_fusion_key(&Url::parse(s).unwrap());
+    assert_ne!(
+        key("https://example.org/Docs"),
+        key("https://example.org/docs")
+    );
+    assert_ne!(
+        key("https://example.org/?id=ABC"),
+        key("https://example.org/?id=abc")
+    );
+    assert_eq!(
+        key("https://EXAMPLE.org/Docs?utm_source=x"),
+        key("https://example.org/Docs")
+    );
+}
+
 struct Fake {
     id: &'static str,
     calls: Arc<Mutex<Vec<&'static str>>>,

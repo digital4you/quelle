@@ -15,13 +15,13 @@ use std::{
 
 use ego_tree::{NodeId, iter::Edge};
 use scraper::{ElementRef, Html, Selector};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::{clean, evidence_url};
 
 /// Rich metadata extracted from HTML `<meta>` / `<link>` tags and response info.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageMeta {
     #[serde(skip_serializing_if = "Option::is_none")]

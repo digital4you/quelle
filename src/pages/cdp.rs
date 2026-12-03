@@ -732,7 +732,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsClient<S> {
     }
 
     async fn recv_text(&mut self) -> Result<String, &'static str> {
-        let mut tmp = [0u8; 65_536];
         loop {
             while let Some((frame, consumed)) = decode_ws_frame(&self.rx, MAX_CDP_MESSAGE)? {
                 self.rx.drain(..consumed);
@@ -765,11 +764,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsClient<S> {
                     _ => {}
                 }
             }
-            let n = self.stream.read(&mut tmp).await.map_err(|_| "ws_read")?;
+            let n = (&mut self.stream)
+                .take(65_536)
+                .read_buf(&mut self.rx)
+                .await
+                .map_err(|_| "ws_read")?;
             if n == 0 {
                 return Err("ws_eof");
             }
-            self.rx.extend_from_slice(&tmp[..n]);
         }
     }
 
@@ -861,7 +863,7 @@ async fn run_cdp_session<S: AsyncRead + AsyncWrite + Unpin>(
         .await;
         // Enable CDP Fetch request interception so every redirected navigation
         // and subresource URL is checked against Quelle's SSRF + DNS policy.
-        let fetch_ok = tokio::time::timeout_at(
+        tokio::time::timeout_at(
             deadline,
             ws.call(
                 "Fetch.enable",
@@ -870,11 +872,9 @@ async fn run_cdp_session<S: AsyncRead + AsyncWrite + Unpin>(
             ),
         )
         .await
-        .ok()
-        .is_some_and(|r| r.is_ok());
-        if fetch_ok {
-            ws.set_fetch_guard(true);
-        }
+        .map_err(|_| PageError::Timeout)?
+        .map_err(|_| PageError::Blocked)?;
+        ws.set_fetch_guard(true);
         if capture_screenshot.is_some() {
             let _ = tokio::time::timeout_at(
                 deadline,
@@ -1204,15 +1204,21 @@ pub(crate) async fn render_chromium_cdp(
     .map_err(|_| PageError::Timeout)?
     .map_err(|_| PageError::NeedsJs)?;
 
-    let ctx_id =
-        tokio::time::timeout_at(deadline, ws.call("Target.createBrowserContext", None, None))
-            .await
-            .map_err(|_| PageError::Timeout)?
-            .map_err(|_| PageError::NeedsJs)?
-            .get("browserContextId")
-            .and_then(Value::as_str)
-            .ok_or(PageError::NeedsJs)?
-            .to_owned();
+    let ctx_id = tokio::time::timeout_at(
+        deadline,
+        ws.call(
+            "Target.createBrowserContext",
+            Some(json!({"disposeOnDetach": true})),
+            None,
+        ),
+    )
+    .await
+    .map_err(|_| PageError::Timeout)?
+    .map_err(|_| PageError::NeedsJs)?
+    .get("browserContextId")
+    .and_then(Value::as_str)
+    .ok_or(PageError::NeedsJs)?
+    .to_owned();
 
     let target_res = tokio::time::timeout_at(
         deadline,

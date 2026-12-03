@@ -440,6 +440,7 @@ impl Search {
                 RerankInput {
                     latest_request: latest,
                     resolved_question: plan.resolved_question.as_deref(),
+                    public_queries: &plan.queries,
                     focus,
                 },
                 candidates,
@@ -760,7 +761,20 @@ impl Search {
         let mut rest = candidates;
         let mut ordered = rest.drain(..fixed).collect::<Vec<_>>();
         let tail = rest.split_off(rest.len().min(POOL));
-        let query = input.resolved_question.unwrap_or(input.latest_request);
+        // The dedicated reranker receives the same public terms as discovery.
+        let query = if self.reranker.is_some() {
+            input
+                .public_queries
+                .iter()
+                .map(|q| q.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            input
+                .resolved_question
+                .unwrap_or(input.latest_request)
+                .to_owned()
+        };
         let hits = rest
             .into_iter()
             .map(|url| {
@@ -777,7 +791,7 @@ impl Search {
             crate::rerank::Strategy::Heuristic
         };
         let (hits, _) = self
-            .rank_candidates(query, query_language(query), hits, &[], strategy)
+            .rank_candidates(&query, query_language(&query), hits, &[], strategy)
             .await;
         let pool: Vec<_> = hits.into_iter().map(|h| h.url).collect();
         if self.reranker.is_some() {
@@ -1037,10 +1051,10 @@ fn count_parts(text: &str, parts: &[&str]) -> usize {
     parts.iter().filter(|part| text.contains(*part)).count()
 }
 
-#[derive(Serialize)]
 struct RerankInput<'a> {
     latest_request: &'a str,
     resolved_question: Option<&'a str>,
+    public_queries: &'a [Query],
     focus: &'a str,
 }
 

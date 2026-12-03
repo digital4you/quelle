@@ -2,14 +2,14 @@
 
 use std::collections::HashSet;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 /// Default chunk target size in approximate LLM tokens.
 pub const DEFAULT_CHUNK_TOKENS: usize = 512;
 
 /// A heading-scoped, atomic Markdown chunk suitable for RAG / LLM ingestion.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Chunk {
     pub index: usize,
@@ -376,7 +376,7 @@ pub fn distill_chunks(
         let mut selected = vec![false; chunks.len()];
         let mut used = 0usize;
         for idx in order {
-            let tk = chunks[idx].tokens;
+            let tk = chunks[idx].tokens + usize::from(used > 0);
             if used + tk <= budget {
                 selected[idx] = true;
                 used += tk;
@@ -403,8 +403,9 @@ pub fn distill_chunks(
         let mut kept = Vec::new();
         let mut used = 0usize;
         for mut chunk in chunks {
-            if used + chunk.tokens <= budget {
-                used += chunk.tokens;
+            let cost = chunk.tokens + usize::from(!kept.is_empty());
+            if used + cost <= budget {
+                used += cost;
                 kept.push(chunk);
             } else if kept.is_empty() {
                 trim_chunk_to_budget(&mut chunk, budget);
@@ -419,13 +420,27 @@ pub fn distill_chunks(
 }
 
 fn trim_chunk_to_budget(chunk: &mut Chunk, budget_tokens: usize) {
-    let max_chars = budget_tokens.saturating_mul(4);
-    if chunk.markdown.chars().count() > max_chars {
-        let cut = crate::truncate(&chunk.markdown, max_chars);
-        let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(h, _)| h);
-        chunk.markdown = format!("{}…", cut.trim_end());
-        chunk.tokens = estimate_tokens(&chunk.markdown).min(budget_tokens);
+    // Reserve a character for the ellipsis and enforce both parts of estimate_tokens.
+    let max_chars = budget_tokens * 4 - 1;
+    let max_words = budget_tokens * 3 / 4;
+    let mut words = 0;
+    let mut space = true;
+    let mut end = 0;
+    for (offset, ch) in chunk.markdown.char_indices().take(max_chars) {
+        if space && !ch.is_whitespace() {
+            words += 1;
+            if words > max_words {
+                break;
+            }
+        }
+        space = ch.is_whitespace();
+        end = offset + ch.len_utf8();
     }
+    chunk
+        .markdown
+        .truncate(chunk.markdown[..end].trim_end().len());
+    chunk.markdown.push('…');
+    chunk.tokens = estimate_tokens(&chunk.markdown);
 }
 
 /// Joins selected chunks back into clean Markdown text.
@@ -492,11 +507,15 @@ pub fn budget_evidence_pack(
     });
 
     let mut selected = vec![false; flat.len()];
+    let mut has_chunk = vec![false; doc_count];
     let mut used = 0usize;
     for idx in order {
-        let tk = flat[idx].1.tokens;
+        let (doc, chunk) = &flat[idx];
+        // Rejoining two chunks inserts a blank line in that document.
+        let tk = chunk.tokens + usize::from(has_chunk[*doc]);
         if used + tk <= budget {
             selected[idx] = true;
+            has_chunk[*doc] = true;
             used += tk;
         }
     }
@@ -529,6 +548,21 @@ pub fn budget_evidence_pack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_chunks_fit_the_reported_estimator() {
+        let url = Url::parse("https://example.org/").unwrap();
+        for text in ["a ".repeat(50), "界".repeat(160)] {
+            let chunks = chunk_markdown(&text, &url, &[], DEFAULT_CHUNK_TOKENS);
+            for focus in [None, Some("words")] {
+                let selected = distill_chunks(chunks.clone(), focus, Some(32));
+                assert_eq!(selected.len(), 1);
+                assert!(selected[0].markdown.ends_with('…'));
+                assert_eq!(selected[0].tokens, estimate_tokens(&selected[0].markdown));
+                assert!(selected[0].tokens <= 32);
+            }
+        }
+    }
 
     #[test]
     fn chunks_preserve_heading_breadcrumbs_and_exact_dom_anchors() {

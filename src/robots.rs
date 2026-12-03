@@ -257,6 +257,7 @@ pub async fn discover_sitemap_urls(
     robots: &RobotsPolicy,
     limit: usize,
     deadline: TokioInstant,
+    accept: impl Fn(&Url) -> bool,
 ) -> Vec<Url> {
     static LOC: OnceLock<Regex> = OnceLock::new();
     let loc_re = LOC.get_or_init(|| {
@@ -314,7 +315,7 @@ pub async fn discover_sitemap_urls(
                 if !visited_sitemaps.contains(&clean) && queue.len() < MAX_SITEMAP_FILES * 2 {
                     queue.push(clean);
                 }
-            } else if seen_urls.insert(clean.clone()) {
+            } else if accept(&clean) && seen_urls.insert(clean.clone()) {
                 urls.push(clean);
                 if urls.len() >= limit {
                     break;

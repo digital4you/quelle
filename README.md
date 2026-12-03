@@ -20,7 +20,7 @@ Copy [.env.example](.env.example) to `.env` and set `QUELLE_TOKEN` to a token of
 ```sh
 docker run -d --name quelle --env-file .env \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
-  -p 127.0.0.1:3000:3000 ghcr.io/digital4you/quelle:master
+  -p 127.0.0.1:3000:3000 ghcr.io/digital4you/quelle:0.1.0
 curl -sS http://127.0.0.1:3000/healthz
 ```
 
@@ -92,7 +92,7 @@ Supply a finished search query or a list of known URLs. Both forms return page t
 | `focusQuery` | No | String (up to 600 chars). Scores and selects the highest-relevance chunks for `maxTokens` / `totalMaxTokens` distillation (defaults to `query` in search mode when chunking or budgeting is set). |
 | `structured` | No | Boolean, default `false`. Return deterministic single-pass `outline` (with `#id` URLs), real data `tables` (excluding layout tables), and `jsonLd` payloads alongside content. |
 | `maxPages` | No | Integer (1–1,000, default `QUELLE_PDF_MAX_PAGES` = 150). Override the PDF page cap for this request. |
-| `stream` | No | Boolean, default `false`. Stream SSE events (`source`, `error`, `done`) as each page completes instead of buffering the full batch. |
+| `stream` | No | Boolean, default `false`. Stream SSE events (`source`, `error`, `done`) as each page completes. With `totalMaxTokens`, Quelle gathers and ranks the batch before emitting the selected sources. |
 
 To fetch known pages directly, pass `urls`. This makes zero search or model calls.
 
@@ -148,6 +148,8 @@ Optional fields: `urls` (multiple seeds), `search` (URL substring filter), `incl
 
 Recursively crawl starting from a single `url` **or** a list of `urls` (1–100 seeds). By default returns HTTP 202 with `{"id":"...","status":"running","url":"/api/crawl/<id>","streamUrl":"/api/crawl/<id>/stream"}`; poll `GET /api/crawl/{id}`, subscribe to live SSE events at `GET /api/crawl/{id}/stream`, or cancel with `DELETE /api/crawl/{id}`. When `QUELLE_STATE_DIR` is configured, periodic checkpoints allow interrupted crawls to resume automatically on restart. Set `"sync": true` for small crawls that should return results directly in one request.
 
+On restart, Quelle restores pages and errors from the last checkpoint and retries pending URLs. Quelle replays crawls from their seeds when an older checkpoint lacks the returned pages and errors. Those checkpoints also omitted the comparison hashes, so an incremental replay can report previously seen pages as added.
+
 ```sh
 curl -sS http://127.0.0.1:3000/api/crawl \
   -H "Authorization: Bearer $QUELLE_TOKEN" -H 'Content-Type: application/json' \
@@ -159,6 +161,8 @@ Optional fields: `maxDepth` (0–10, default 2), `limit` (1–1000, default 50),
 ### Extract mode · `POST /api/extract`
 
 Scrape `url`, `urls` (1–20), or a search `query` (with optional `render`, `waitFor`, `waitForSelector`, `scrollSteps`, and `actions`) and extract structured JSON matching `prompt` and/or JSON `schema` using the configured model, with automatic schema validation and 1-shot corrective retry.
+
+Extraction reads all supplied URLs unless you set `limit`. Query discovery defaults to five results. Quelle checks JSON syntax and the schema keywords `type`, `required`, `properties`, `items`, and `enum` locally. If the model output still fails these checks, the endpoint returns HTTP 502 with `invalid_extraction_output`.
 
 ```sh
 curl -sS http://127.0.0.1:3000/api/extract \

@@ -6,9 +6,8 @@
 //!   synchronous mode (`sync: true`).
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
-    hash::{Hash, Hasher},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -71,10 +70,10 @@ pub enum CrawlStatus {
     Failed,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CrawlErrorEntry {
     pub url: Url,
-    pub error: &'static str,
+    pub error: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,7 +88,7 @@ pub struct ChangeSummary {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum CrawlStreamEvent {
     Page {
-        data: Box<ScrapedPage>,
+        data: Arc<ScrapedPage>,
         completed: usize,
         total: usize,
     },
@@ -118,7 +117,7 @@ pub struct CrawlJobSnapshot {
     pub failed: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes: Option<ChangeSummary>,
-    pub data: Vec<ScrapedPage>,
+    pub data: Vec<Arc<ScrapedPage>>,
     pub errors: Vec<CrawlErrorEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub llms_txt: Option<String>,
@@ -128,7 +127,7 @@ pub struct CrawlJobSnapshot {
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredPageSnapshot {
     hash: String,
-    markdown: Option<String>,
+    markdown: Option<Arc<str>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -161,6 +160,8 @@ struct CrawlCheckpointConfig {
     concurrency: usize,
     incremental: bool,
     omit_unchanged_content: bool,
+    #[serde(default)]
+    previous: HashMap<String, StoredPageSnapshot>,
     #[serde(default)]
     llms_txt: bool,
 }
@@ -195,6 +196,7 @@ impl CrawlCheckpointConfig {
             concurrency: cfg.concurrency,
             incremental: cfg.incremental,
             omit_unchanged_content: cfg.omit_unchanged_content,
+            previous: cfg.previous.clone(),
             llms_txt: cfg.llms_txt,
         }
     }
@@ -212,6 +214,7 @@ impl CrawlCheckpointConfig {
             respect_robots: self.respect_robots,
             scrape_options: ScrapeOptions {
                 formats: self.formats,
+                crawl_snapshot: true,
                 extract: ExtractOptions {
                     only_main_content: self.only_main_content,
                     include_tags: self.include_tags,
@@ -234,7 +237,7 @@ impl CrawlCheckpointConfig {
             incremental: self.incremental,
             omit_unchanged_content: self.omit_unchanged_content,
             llms_txt: self.llms_txt,
-            previous: HashMap::new(),
+            previous: self.previous,
         }
     }
 
@@ -268,6 +271,7 @@ impl CrawlCheckpointConfig {
             concurrency: 2,
             incremental: false,
             omit_unchanged_content: false,
+            previous: HashMap::new(),
             llms_txt: false,
         }
     }
@@ -279,8 +283,10 @@ struct CrawlCheckpoint {
     status: CrawlStatus,
     frontier: Vec<(Url, usize)>,
     seen: Vec<Url>,
-    completed: usize,
-    failed: usize,
+    // Older checkpoints only contain counts. Replay those jobs from their seeds.
+    data: Option<Vec<Arc<ScrapedPage>>>,
+    #[serde(default)]
+    errors: Vec<CrawlErrorEntry>,
     changes: Option<ChangeSummary>,
     page_snapshots: HashMap<String, StoredPageSnapshot>,
     config: CrawlCheckpointConfig,
@@ -296,7 +302,7 @@ struct CrawlJobState {
     failed: usize,
     changes: Option<ChangeSummary>,
     page_snapshots: HashMap<String, StoredPageSnapshot>,
-    data: Vec<ScrapedPage>,
+    data: Vec<Arc<ScrapedPage>>,
     errors: Vec<CrawlErrorEntry>,
     include_llms_txt: bool,
     seed_url: Option<Url>,
@@ -395,7 +401,8 @@ impl CrawlManager {
                 .filter(|e| {
                     e.file_name()
                         .to_str()
-                        .is_some_and(|n| n.starts_with("crawl-") && n.ends_with(".json"))
+                        .and_then(|n| n.strip_suffix(".json"))
+                        .is_some_and(valid_crawl_id)
                 })
                 .filter_map(|e| {
                     let mtime = e.metadata().ok()?.modified().ok()?;
@@ -428,13 +435,17 @@ impl CrawlManager {
         if !valid_crawl_id(&checkpoint.id) {
             return;
         }
-        let Ok(bytes) = serde_json::to_vec(checkpoint) else {
-            return;
-        };
         let target = dir.join(format!("{}.checkpoint.json", checkpoint.id));
         let tmp = dir.join(format!("{}.checkpoint.json.tmp", checkpoint.id));
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &target);
+        let save = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut writer = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            serde_json::to_writer(&mut writer, checkpoint)?;
+            writer.flush()?;
+            std::fs::rename(&tmp, &target)
+        };
+        if let Err(error) = save() {
+            tracing::warn!(id = %checkpoint.id, %error, "could not save crawl checkpoint");
         }
     }
 
@@ -482,23 +493,40 @@ impl CrawlManager {
     /// Resumes any interrupted crawls persisted in `QUELLE_STATE_DIR` on startup.
     pub fn resume_interrupted(&self, app: Arc<App>) {
         let checkpoints = self.list_interrupted_checkpoints();
-        for cp in checkpoints.into_iter().take(MAX_CONCURRENT_CRAWLS) {
+        for mut cp in checkpoints.into_iter().take(MAX_CONCURRENT_CRAWLS) {
             let Ok(crawl_permit) = self.slots.clone().try_acquire_owned() else {
                 break;
             };
             let (tx, _) = broadcast::channel(256);
+            let resumed = cp.data.is_some().then(|| ResumedState {
+                frontier: std::mem::take(&mut cp.frontier),
+                seen: std::mem::take(&mut cp.seen),
+            });
+            let data = cp.data.unwrap_or_default();
+            let total = resumed
+                .as_ref()
+                .map_or(cp.config.seeds.len(), |r| r.seen.len());
+            let completed = data.len();
             let job = Arc::new(Mutex::new(CrawlJobState {
                 id: cp.id.clone(),
                 status: CrawlStatus::Running,
                 started: StdInstant::now(),
                 finished_elapsed_ms: None,
-                total: cp.seen.len().max(cp.completed + cp.frontier.len()),
-                completed: cp.completed,
-                failed: cp.failed,
-                changes: cp.changes,
-                page_snapshots: cp.page_snapshots.clone(),
-                data: Vec::new(),
-                errors: Vec::new(),
+                total,
+                completed,
+                failed: cp.errors.len(),
+                changes: if resumed.is_some() {
+                    cp.changes
+                } else {
+                    cp.config.incremental.then(ChangeSummary::default)
+                },
+                page_snapshots: if resumed.is_some() {
+                    cp.page_snapshots
+                } else {
+                    HashMap::new()
+                },
+                data,
+                errors: cp.errors,
                 include_llms_txt: cp.config.llms_txt,
                 seed_url: cp.config.seeds.first().cloned(),
                 cancel: Arc::new(AtomicBool::new(false)),
@@ -510,23 +538,13 @@ impl CrawlManager {
             tracing::info!(
                 stage = "crawl_resumed",
                 id = %job_id,
-                completed = cp.completed,
-                remaining = cp.frontier.len()
+                completed,
+                remaining = resumed.as_ref().map_or(total, |r| r.frontier.len())
             );
             tokio::spawn(async move {
                 let _crawl_permit = crawl_permit;
                 let config = cp.config.into_crawl_config();
-                run_crawl_inner(
-                    app_bg,
-                    job,
-                    config,
-                    Some(ResumedState {
-                        frontier: cp.frontier,
-                        seen: cp.seen,
-                        finished: cp.completed + cp.failed,
-                    }),
-                )
-                .await;
+                run_crawl_inner(app_bg, job, config, resumed).await;
             });
         }
     }
@@ -538,7 +556,7 @@ impl CrawlManager {
             url_key.to_owned(),
             StoredPageSnapshot {
                 hash: hash.to_owned(),
-                markdown: Some(md.to_owned()),
+                markdown: Some(md.into()),
             },
         );
         self.persist_snapshots(id, &map);
@@ -718,15 +736,12 @@ pub async fn map_handle(State(app): State<Arc<App>>, req: Request<Body>) -> Resp
                 &policy,
                 limit.saturating_sub(discovered.len()),
                 deadline,
+                |u| !seen.contains(u) && accept_url(u),
             )
             .await;
             for u in sm_urls {
-                if discovered.len() >= limit {
-                    break;
-                }
-                if accept_url(&u) && seen.insert(u.clone()) {
-                    discovered.push(u);
-                }
+                seen.insert(u.clone());
+                discovered.push(u);
             }
         }
     }
@@ -1007,6 +1022,7 @@ pub async fn start_handle(State(app): State<Arc<App>>, req: Request<Body>) -> Re
         respect_robots: input.respect_robots,
         scrape_options: ScrapeOptions {
             formats: fetch_formats,
+            crawl_snapshot: true,
             extract: ExtractOptions {
                 only_main_content: input.only_main_content,
                 include_tags: input.include_tags,
@@ -1066,6 +1082,20 @@ pub async fn start_handle(State(app): State<Arc<App>>, req: Request<Body>) -> Re
         events: tx,
     }));
     app.crawls.insert(Arc::clone(&job));
+    // A restart during seed or sitemap discovery can replay from the original request.
+    if app.crawls.state_dir.is_some() {
+        app.crawls.persist_checkpoint(&CrawlCheckpoint {
+            id: id.clone(),
+            status: CrawlStatus::Running,
+            frontier: Vec::new(),
+            seen: Vec::new(),
+            data: None,
+            errors: Vec::new(),
+            changes: None,
+            page_snapshots: HashMap::new(),
+            config: CrawlCheckpointConfig::from_crawl_config(&config),
+        });
+    }
 
     if input.sync {
         let _api_permit = api_permit;
@@ -1117,7 +1147,7 @@ pub async fn stream_handle(
     let stream = async_stream::stream! {
         for (idx, page) in snapshot.data.into_iter().enumerate() {
             let ev = CrawlStreamEvent::Page {
-                data: Box::new(page),
+                data: page,
                 completed: idx + 1,
                 total: snapshot.total,
             };
@@ -1216,7 +1246,6 @@ fn authorized(app: &App, req: &Request<Body>) -> bool {
 struct ResumedState {
     frontier: Vec<(Url, usize)>,
     seen: Vec<Url>,
-    finished: usize,
 }
 
 async fn run_crawl(app: Arc<App>, job: Arc<Mutex<CrawlJobState>>, config: CrawlConfig) {
@@ -1230,23 +1259,27 @@ async fn run_crawl_inner(
     resumed: Option<ResumedState>,
 ) {
     let deadline = Instant::now() + config.timeout;
-    let (cancel, job_id) = {
+    let (cancel, job_id, mut seen_content_hashes) = {
         let g = job.lock().expect("job lock");
-        (g.cancel.clone(), g.id.clone())
+        let hashes: HashSet<String> = g.page_snapshots.values().map(|s| s.hash.clone()).collect();
+        (g.cancel.clone(), g.id.clone(), hashes)
     };
-    let checkpoint_cfg = CrawlCheckpointConfig::from_crawl_config(&config);
+    let checkpoint_cfg = app
+        .crawls
+        .state_dir
+        .as_ref()
+        .map(|_| CrawlCheckpointConfig::from_crawl_config(&config));
     let allowed_hosts = seed_hosts(&config.seeds);
 
     let mut frontier: VecDeque<(Url, usize)> = VecDeque::new();
     let mut seen: HashSet<Url> = HashSet::new();
-    let mut seen_content_hashes: HashSet<u64> = HashSet::new();
     let mut robots_by_origin: HashMap<String, robots::RobotsPolicy> = HashMap::new();
     let mut finished_count = 0usize;
 
     if let Some(saved) = resumed {
         frontier.extend(saved.frontier);
         seen.extend(saved.seen);
-        finished_count = saved.finished;
+        finished_count = seen.len().saturating_sub(frontier.len());
     } else {
         // Seed initial URLs at depth 0
         for seed in &config.seeds {
@@ -1278,29 +1311,22 @@ async fn run_crawl_inner(
                     &policy,
                     config.limit.saturating_sub(seen.len()),
                     deadline,
+                    |u| {
+                        !seen.contains(u)
+                            && host_matches(
+                                u,
+                                &allowed_hosts,
+                                config.allow_subdomains,
+                                config.allow_external_links,
+                            )
+                            && path_matches(u.path(), &config.include_paths, &config.exclude_paths)
+                            && (!config.respect_robots || policy.is_allowed(u))
+                    },
                 )
                 .await;
                 for u in sm_urls {
-                    if seen.len() >= config.limit {
-                        break;
-                    }
-                    if !host_matches(
-                        &u,
-                        &allowed_hosts,
-                        config.allow_subdomains,
-                        config.allow_external_links,
-                    ) {
-                        continue;
-                    }
-                    if !path_matches(u.path(), &config.include_paths, &config.exclude_paths) {
-                        continue;
-                    }
-                    if config.respect_robots && !policy.is_allowed(&u) {
-                        continue;
-                    }
-                    if seen.insert(u.clone()) {
-                        frontier.push_back((u, 1));
-                    }
+                    seen.insert(u.clone());
+                    frontier.push_back((u, 1));
                 }
             }
             robots_by_origin.insert(origin, policy);
@@ -1312,10 +1338,33 @@ async fn run_crawl_inner(
     }
 
     let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut active = Vec::new();
 
     loop {
         if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
             break;
+        }
+
+        if let Some(cfg) = &checkpoint_cfg
+            && (finished_count <= 1 || finished_count.is_multiple_of(3))
+        {
+            let checkpoint = {
+                let g = job.lock().expect("job lock");
+                CrawlCheckpoint {
+                    id: job_id.clone(),
+                    status: g.status,
+                    frontier: active.iter().chain(&frontier).cloned().collect(),
+                    seen: seen.iter().cloned().collect(),
+                    data: Some(g.data.clone()),
+                    errors: g.errors.clone(),
+                    changes: g.changes,
+                    page_snapshots: g.page_snapshots.clone(),
+                    config: cfg.clone(),
+                }
+            };
+            let app = Arc::clone(&app);
+            let _ = tokio::task::spawn_blocking(move || app.crawls.persist_checkpoint(&checkpoint))
+                .await;
         }
 
         // Fill up to `config.concurrency` workers from the frontier.
@@ -1339,7 +1388,7 @@ async fn run_crawl_inner(
                         g.failed += 1;
                         g.errors.push(CrawlErrorEntry {
                             url,
-                            error: "robots_disallowed",
+                            error: "robots_disallowed".to_owned(),
                         });
                     }
                     finished_count += 1;
@@ -1349,6 +1398,7 @@ async fn run_crawl_inner(
 
             let slots = app.search.page_slots.clone();
             let opts = config.scrape_options.clone();
+            active.push((url.clone(), depth));
             in_flight.push(async move {
                 let result = tokio::time::timeout_at(deadline, async {
                     let permit = slots
@@ -1367,6 +1417,7 @@ async fn run_crawl_inner(
             break;
         };
         finished_count += 1;
+        active.retain(|(u, _)| u != &url);
 
         match result {
             Ok(mut page) => {
@@ -1405,22 +1456,18 @@ async fn run_crawl_inner(
                     page.links = None;
                 }
                 // Deduplicate identical page content across URL aliases (?utm_*, print views, etc.)
-                let primary = page
-                    .markdown
+                let snapshot_md = page.crawl_markdown.take();
+                let primary = snapshot_md
                     .as_deref()
-                    .or(page.text.as_deref())
-                    .or(page.html.as_deref())
-                    .unwrap_or("");
-                let content_hash = fingerprint_text(primary);
-                if !primary.is_empty() && !seen_content_hashes.insert(content_hash) {
+                    .expect("crawl requests capture markdown");
+                let stable_hash = stable_content_hash(primary);
+                if !primary.is_empty() && !seen_content_hashes.insert(stable_hash.clone()) {
                     if let Ok(mut g) = job.lock() {
                         g.total = seen.len();
                     }
                     continue;
                 }
-                let stable_hash = stable_content_hash(primary);
                 let url_key = selection::url_key(&page.url);
-                let snapshot_md = page.markdown.clone().or_else(|| page.text.clone());
 
                 let mut status_for_summary = None;
                 if config.incremental {
@@ -1468,11 +1515,12 @@ async fn run_crawl_inner(
                         url_key,
                         StoredPageSnapshot {
                             hash: stable_hash,
-                            markdown: snapshot_md,
+                            markdown: snapshot_md.map(Arc::from),
                         },
                     );
+                    let page = Arc::new(page);
                     let _ = g.events.send(CrawlStreamEvent::Page {
-                        data: Box::new(page.clone()),
+                        data: Arc::clone(&page),
                         completed: g.completed,
                         total: g.total,
                     });
@@ -1485,7 +1533,7 @@ async fn run_crawl_inner(
                     g.total = seen.len();
                     let entry = CrawlErrorEntry {
                         url,
-                        error: err.code(),
+                        error: err.code().to_owned(),
                     };
                     let _ = g.events.send(CrawlStreamEvent::Error {
                         data: entry.clone(),
@@ -1495,26 +1543,6 @@ async fn run_crawl_inner(
                     g.errors.push(entry);
                 }
             }
-        }
-
-        // Persist periodic mid-crawl checkpoints when QUELLE_STATE_DIR is configured
-        // so interrupted crawls can resume cleanly on restart.
-        if (finished_count == 1 || finished_count.is_multiple_of(3))
-            && let Ok(g) = job.lock()
-        {
-            let cp = CrawlCheckpoint {
-                id: job_id.clone(),
-                status: g.status,
-                frontier: frontier.iter().cloned().collect(),
-                seen: seen.iter().cloned().collect(),
-                completed: g.completed,
-                failed: g.failed,
-                changes: g.changes,
-                page_snapshots: g.page_snapshots.clone(),
-                config: checkpoint_cfg.clone(),
-            };
-            drop(g);
-            app.crawls.persist_checkpoint(&cp);
         }
     }
 
@@ -1541,17 +1569,17 @@ async fn run_crawl_inner(
     } else {
         None
     };
-    app.crawls.remove_checkpoint(&job_id);
     if let Some((job_id, snapshots)) = persist_data {
         app.crawls.persist_snapshots(&job_id, &snapshots);
     }
+    app.crawls.remove_checkpoint(&job_id);
 }
 
 // ---------------------------------------------------------------------------
 // URL / Path Matching Helpers
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ChangeStatus {
     Added,
@@ -1559,8 +1587,8 @@ pub enum ChangeStatus {
     Unchanged,
 }
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
 pub struct SectionDiff {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub added_sections: Vec<String>,
@@ -1734,14 +1762,6 @@ fn sha256_hex(data: &[u8]) -> String {
         let _ = write!(&mut out, "{word:08x}");
     }
     out
-}
-
-fn fingerprint_text(text: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    for word in text.split_whitespace() {
-        word.hash(&mut hasher);
-    }
-    hasher.finish()
 }
 
 fn origin_key(url: &Url) -> String {
@@ -2068,7 +2088,7 @@ Pass previousHashes or sinceCrawlId.";
             "https://example.org/docs".to_owned(),
             StoredPageSnapshot {
                 hash: "sha256:111".to_owned(),
-                markdown: Some("# Docs".to_owned()),
+                markdown: Some("# Docs".into()),
             },
         );
         let checkpoint = CrawlCheckpoint {
@@ -2076,8 +2096,15 @@ Pass previousHashes or sinceCrawlId.";
             status: CrawlStatus::Running,
             frontier: vec![(next.clone(), 1)],
             seen: vec![seed.clone(), next.clone()],
-            completed: 1,
-            failed: 0,
+            data: Some(vec![
+                serde_json::from_value(serde_json::json!({
+                    "url": seed, "title": "Docs", "metadata": {}, "truncated": false,
+                    "markdown": "# Docs", "retrieval": "chromium",
+                    "diff": {"changedSections": ["Docs"]}
+                }))
+                .unwrap(),
+            ]),
+            errors: Vec::new(),
             changes: None,
             page_snapshots: snaps,
             config: CrawlCheckpointConfig::for_test(vec![seed]),
@@ -2091,7 +2118,9 @@ Pass previousHashes or sinceCrawlId.";
         assert_eq!(interrupted[0].id, "crawl-abcdef-0007");
         assert_eq!(interrupted[0].frontier.len(), 1);
         assert_eq!(interrupted[0].frontier[0].0, next);
-        assert_eq!(interrupted[0].completed, 1);
+        let page = &interrupted[0].data.as_ref().unwrap()[0];
+        assert_eq!(page.markdown.as_deref(), Some("# Docs"));
+        assert_eq!(page.diff.as_ref().unwrap().changed_sections, ["Docs"]);
 
         // Removing checkpoint on completion clears it.
         m2.remove_checkpoint("crawl-abcdef-0007");
