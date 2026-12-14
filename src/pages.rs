@@ -1439,11 +1439,15 @@ async fn fetch_uncached(
             let out =
                 render_with_fallback(&url, threshold, None, None, 0, &[], false, None, deadline)
                     .await?;
+            let resolved_url = out.final_url.unwrap_or(url);
             let mut source = match (out.validated, relevance) {
-                (Some(source), None) => source,
+                (Some(mut source), None) => {
+                    source.metadata.url = resolved_url;
+                    source
+                }
                 _ => {
                     parse(
-                        url,
+                        resolved_url,
                         out.html,
                         Some("text/html; charset=utf-8".to_owned()),
                         relevance,
@@ -1646,8 +1650,9 @@ pub async fn scrape(
                     deadline,
                 )
                 .await?;
+                let resolved_url = out.final_url.unwrap_or(u);
                 let page = build_scraped_html(
-                    u,
+                    resolved_url,
                     req,
                     200,
                     Some("text/html; charset=utf-8".to_owned()),
@@ -2114,6 +2119,7 @@ struct RenderedPage {
     validated: Option<Source>,
     screenshot: Option<String>,
     retrieval: &'static str,
+    final_url: Option<Url>,
 }
 
 /// Escalates from Tier 2 (Lightpanda) to optional Tier 3 Chromium CDP
@@ -2179,6 +2185,7 @@ async fn render_with_fallback(
                             validated: Some(source),
                             screenshot: None,
                             retrieval: "rendered",
+                            final_url: None,
                         });
                     }
                     Err(
@@ -2235,6 +2242,7 @@ async fn render_with_fallback(
                     validated: None,
                     screenshot: out.screenshot,
                     retrieval: "chromium",
+                    final_url: None,
                 });
             }
             Err(err)
@@ -2252,7 +2260,7 @@ async fn render_with_fallback(
     }
 
     if let Some(sidecar) = browser_sidecar() {
-        let (html, cut) = render_sidecar(sidecar, url, wait_for_ms, deadline).await?;
+        let (html, cut, final_url) = render_sidecar(sidecar, url, wait_for_ms, deadline).await?;
         return Ok(RenderedPage {
             html,
             truncated: cut,
@@ -2260,6 +2268,7 @@ async fn render_with_fallback(
             validated: None,
             screenshot: None,
             retrieval: "sidecar",
+            final_url,
         });
     }
 
@@ -2274,7 +2283,7 @@ async fn render_sidecar(
     url: &Url,
     wait_for_ms: Option<u64>,
     deadline: Instant,
-) -> Result<(Vec<u8>, bool), PageError> {
+) -> Result<(Vec<u8>, bool, Option<Url>), PageError> {
     let clean = public_url(url.clone())?;
     let _ = resolve_public_addrs(&clean).await?;
     let _slot = render_slots()
@@ -2313,9 +2322,10 @@ async fn render_sidecar(
     .map_err(|_| PageError::Timeout)?
     .map_err(|_| PageError::Transport)?;
 
-    let mut html = if is_json {
+    let (mut html, final_url) = if is_json {
         #[derive(Deserialize)]
         struct SidecarResponse {
+            url: Option<String>,
             content: Option<String>,
             html: Option<String>,
             #[serde(rename = "pageStatusCode")]
@@ -2326,13 +2336,26 @@ async fn render_sidecar(
         if let Some(error) = parsed.page_status_code.and_then(status_error) {
             return Err(error);
         }
-        parsed
+        let resolved = match parsed
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let candidate = Url::parse(raw).map_err(|_| PageError::Target)?;
+                Some(public_url(candidate)?)
+            }
+            None => None,
+        };
+        let bytes = parsed
             .content
             .or(parsed.html)
             .ok_or(PageError::Unreadable)?
-            .into_bytes()
+            .into_bytes();
+        (bytes, resolved)
     } else {
-        body
+        (body, None)
     };
     let truncated = cut || html.len() > PAGE_BYTES;
     html.truncate(PAGE_BYTES);
@@ -2342,7 +2365,7 @@ async fn render_sidecar(
         elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         ok = true
     );
-    Ok((html, truncated))
+    Ok((html, truncated, final_url))
 }
 
 /// Renders a script-only page with Lightpanda and returns the resulting

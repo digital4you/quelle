@@ -44,6 +44,7 @@ use crate::{
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(110);
+const ADMIT_WAIT: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BODY: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug)]
@@ -180,7 +181,8 @@ async fn admit<T: DeserializeOwned>(
             "backend_authentication_required",
         ));
     }
-    let Ok(permit) = app.slots.clone().try_acquire_owned() else {
+    let Ok(Ok(permit)) = tokio::time::timeout(ADMIT_WAIT, app.slots.clone().acquire_owned()).await
+    else {
         return Err(problem(StatusCode::SERVICE_UNAVAILABLE, "search_capacity"));
     };
     let body = match tokio::time::timeout(
@@ -586,7 +588,9 @@ fn configure() -> Result<(SocketAddr, Arc<App>), &'static str> {
     };
     politeness::global().set_state_dir(state_dir.clone());
     engines.set_state_dir(state_dir.clone());
-    let concurrent = positive_env("QUELLE_CONCURRENCY", 8, 1, 64)?;
+    let concurrent = positive_env("QUELLE_CONCURRENCY", 24, 1, 64)?;
+    let page_concurrent =
+        positive_env("QUELLE_PAGE_CONCURRENCY", (concurrent * 2).min(48), 4, 128)?;
     let app = App {
         started: std::time::Instant::now(),
         authorization,
@@ -595,7 +599,7 @@ fn configure() -> Result<(SocketAddr, Arc<App>), &'static str> {
             model,
             reranker,
             engines,
-            page_slots: Arc::new(Semaphore::new(concurrent * 4)),
+            page_slots: Arc::new(Semaphore::new(page_concurrent)),
         },
         crawls: crawl::CrawlManager::with_state_dir(state_dir),
     };
