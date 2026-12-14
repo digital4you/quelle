@@ -19,7 +19,7 @@ use url::Url;
 
 use crate::{
     App, Failure, REQUEST_TIMEOUT, admit,
-    discovery::{CallerKeys, Language, Query, RESULTS_PER_QUERY, SearchOptions},
+    discovery::{CallerKeys, Candidate, Language, Query, RESULTS_PER_QUERY, SearchOptions},
     pages, politeness, privacy, problem,
     rerank::Strategy,
     search::query_language,
@@ -36,6 +36,10 @@ enum Input {
     Urls {
         urls: Vec<Url>,
         limit: Option<usize>,
+        #[serde(default, rename = "allowEmpty")]
+        allow_empty: bool,
+        #[serde(rename = "timeoutMs")]
+        timeout_ms: Option<u64>,
         #[serde(default)]
         chunks: bool,
         #[serde(rename = "maxTokens")]
@@ -66,6 +70,10 @@ enum Input {
         preferred_domains: Vec<String>,
         #[serde(rename = "followUp")]
         follow_up: Option<bool>,
+        #[serde(default, rename = "allowEmpty")]
+        allow_empty: bool,
+        #[serde(rename = "timeoutMs")]
+        timeout_ms: Option<u64>,
         #[serde(default)]
         chunks: bool,
         #[serde(rename = "maxTokens")]
@@ -114,6 +122,18 @@ impl Input {
     fn wants_chunks_output(&self) -> bool {
         match self {
             Self::Urls { chunks, .. } | Self::Search { chunks, .. } => *chunks,
+        }
+    }
+
+    fn allow_empty(&self) -> bool {
+        match self {
+            Self::Urls { allow_empty, .. } | Self::Search { allow_empty, .. } => *allow_empty,
+        }
+    }
+
+    fn timeout_ms(&self) -> Option<u64> {
+        match self {
+            Self::Urls { timeout_ms, .. } | Self::Search { timeout_ms, .. } => *timeout_ms,
         }
     }
 
@@ -174,6 +194,12 @@ impl Input {
 
     fn valid(&self) -> bool {
         if !(1..=RESULTS_PER_QUERY).contains(&self.limit()) {
+            return false;
+        }
+        if let Some(ms) = self.timeout_ms()
+            && !(1_000..=u64::try_from(REQUEST_TIMEOUT.as_millis()).unwrap_or(110_000))
+                .contains(&ms)
+        {
             return false;
         }
         let (max_tokens, total_max_tokens, chunk_tokens, focus_query, max_pages) = match self {
@@ -285,6 +311,8 @@ struct Diagnostics {
 #[derive(Default, Serialize)]
 struct Extraction {
     sources: Vec<Document>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidates: Option<Vec<Candidate>>,
     errors: Vec<ReadError>,
     diagnostics: Diagnostics,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -423,7 +451,7 @@ impl Extraction {
                     error: error.code(),
                 }),
             }
-            if accepted.len() < needed {
+            if accepted.len() < needed && Instant::now() < deadline {
                 spawn_next(&mut iter, &mut in_flight, &mut pending_ranks);
             }
         }
@@ -487,12 +515,17 @@ async fn fetch_stream_one(
 
 pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let started = Instant::now();
-    let deadline = started + REQUEST_TIMEOUT;
     let keys = CallerKeys::read(req.headers());
     let (permit, input) = match admit(&app, req, Input::valid).await {
         Ok(admitted) => admitted,
         Err(response) => return response,
     };
+    let budget = input
+        .timeout_ms()
+        .map(Duration::from_millis)
+        .unwrap_or(REQUEST_TIMEOUT)
+        .min(REQUEST_TIMEOUT);
+    let deadline = started + budget;
     let caller = match app.search.engines.caller_engines(keys) {
         Ok(caller) => caller,
         Err(code) => return problem(StatusCode::BAD_REQUEST, code),
@@ -502,6 +535,7 @@ pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response
     let total_max_tokens = input.total_max_tokens();
     let keep_chunks = input.wants_chunks_output();
     let streaming = input.stream();
+    let allow_empty = input.allow_empty();
     let is_search = matches!(input, Input::Search { .. });
     let mut output = Extraction::default();
     let mut followup = None;
@@ -544,28 +578,49 @@ pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response
                     language: query.language,
                 });
             }
-            let (hits, failure, _) = app
-                .search
-                .discover(
+            let Ok((hits, failure, _)) = tokio::time::timeout_at(
+                deadline,
+                app.search.discover(
                     std::slice::from_ref(&query),
                     SearchOptions {
                         count: candidate_limit.unwrap_or(RESULTS_PER_QUERY),
                         spellcheck: false,
                     },
                     &caller,
-                )
-                .await;
+                ),
+            )
+            .await
+            else {
+                return problem(Failure::Deadline.status(), Failure::Deadline.code());
+            };
             if let Some(failure) = failure {
                 return problem(failure.status(), failure.code());
             }
             let ranked_at = Instant::now();
-            let (hits, fallback) = app
-                .search
-                .rank_candidates(&query.text, query.language, hits, &preferred, strategy)
-                .await;
+            let (hits, fallback) = match tokio::time::timeout_at(
+                deadline,
+                app.search.rank_candidates(
+                    &query.text,
+                    query.language,
+                    hits.clone(),
+                    &preferred,
+                    strategy,
+                ),
+            )
+            .await
+            {
+                Ok(ranked) => ranked,
+                Err(_) => (hits, Some("timeout")),
+            };
             output.diagnostics.ranking_ms = ranked_at.elapsed().as_millis() as u64;
             output.diagnostics.ranking_fallback = fallback;
-            hits.into_iter().map(|hit| hit.url).collect()
+            let public_hits: Vec<Candidate> = hits
+                .into_iter()
+                .filter(|hit| pages::public_url(hit.url.clone()).is_ok())
+                .collect();
+            let urls = public_hits.iter().map(|hit| hit.url.clone()).collect();
+            output.candidates = Some(public_hits);
+            urls
         }
     };
 
@@ -573,6 +628,9 @@ pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response
         let stream = async_stream::stream! {
             let _permit = permit;
             let mut diag = output.diagnostics;
+            if let Some(candidates) = output.candidates {
+                yield sse_event(json!({ "type": "candidates", "data": candidates }));
+            }
             let mut queued = HashSet::new();
             let clean_urls: Vec<Url> = urls
                 .into_iter()
@@ -622,6 +680,7 @@ pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response
                     }
                 }
                 if emitted < limit
+                    && Instant::now() < deadline
                     && let Some(url) = iter.next()
                 {
                     in_flight.push(fetch_stream_one(
@@ -737,6 +796,9 @@ pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response
         let stream = async_stream::stream! {
             let _permit = permit;
             let output = collect.await;
+            if let Some(candidates) = output.candidates {
+                yield sse_event(json!({ "type": "candidates", "data": candidates }));
+            }
             for doc in output.sources {
                 yield sse_event(json!({ "type": "source", "data": doc }));
             }
@@ -751,7 +813,7 @@ pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response
     }
     let _permit = permit;
     let mut output = collect.await;
-    let status = if output.sources.is_empty() {
+    let status = if output.sources.is_empty() && !allow_empty {
         output.error = Some("no_readable_sources");
         StatusCode::UNPROCESSABLE_ENTITY
     } else {
