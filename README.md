@@ -120,7 +120,7 @@ Hard failures have distinct codes: `not_found` (404/410), `authentication_requir
 
 For dedicated ranking, configure `QUELLE_RERANK_URL` with the complete `/rerank` endpoint and `QUELLE_RERANK_MODEL`. `QUELLE_RERANK_API_KEY` is optional; `QUELLE_RERANK_TIMEOUT_MS` defaults to 3000 (100–30000). The endpoint accepts public query text and bounded title/URL/snippet documents in the vLLM/Jina-style rerank contract. Content requests opt in using `selection: "rerank"`; answer requests use it instead of chat ranking when configured. `selection: "chat"` uses the configured answer model, bounded to five seconds. Malformed indices, duplicate indices, network failures and timeouts preserve every candidate in heuristic order. Rank scores are selection signals, not evidence.
 
-Identical concurrent discovery and page reads are coalesced. Full-text extraction has a bounded 16 MiB cache, tied to the raw response fingerprint and freshness. HTTP caches honor `no-store`, `private`, `no-cache` and `max-age`; expired bodies with ETag/Last-Modified can be conditionally refreshed. Redirects and fresh requests still undergo public-address validation and DNS pinning.
+Identical concurrent discovery and page reads are coalesced. Full-text extraction has a bounded 16 MiB cache, tied to the raw response fingerprint and freshness. HTTP caches honor `no-store`, `private`, `no-cache` and `max-age`; expired bodies with ETag/Last-Modified can be conditionally refreshed for 30 minutes, or for 8 days with `QUELLE_STATE_DIR`. Redirects and fresh requests still undergo public-address validation and DNS pinning.
 
 ### Scrape mode · `POST /api/scrape`
 
@@ -168,6 +168,8 @@ Scrape `url`, `urls` (1–20), or a search `query` (with optional `render`, `wai
 
 Extraction reads all supplied URLs unless you set `limit`. Query discovery defaults to five results. Quelle checks JSON syntax and the schema keywords `type`, `required`, `properties`, `items`, and `enum` locally. If the model output still fails these checks, the endpoint returns HTTP 502 with `invalid_extraction_output`.
 
+Pages share the model's context. When they do not all fit, Quelle keeps short pages whole and condenses long ones to their opening and the passages that best match the schema, query and prompt. `truncated` in the response lists the URLs of pages the model did not see in full. If the prompt cannot fit at all, the endpoint returns HTTP 422 with `context_too_large`.
+
 ```sh
 curl -sS http://127.0.0.1:3000/api/extract \
   -H "Authorization: Bearer $QUELLE_TOKEN" -H 'Content-Type: application/json' \
@@ -192,6 +194,8 @@ Run `quelle mcp` to expose Quelle over Model Context Protocol stdio JSON-RPC 2.0
   }
 }
 ```
+
+`quelle_search` returns the most relevant passages of up to 5 pages, about 8,000 tokens in total, unless the call sets `limit`, `maxTokens` or `totalMaxTokens`.
 
 Zero-dependency clients are included in `clients/python/quelle.py` (stdlib `urllib`) and `clients/typescript/quelle.ts` (`fetch` + SSE async generators). Both accept caller search keys (`search_keys={"brave": ...}` in Python, `searchKeys: { brave: ... }` in TypeScript) and send them as the headers above.
 
@@ -257,7 +261,7 @@ Set `QUELLE_SEARCH_ENGINES` to a comma-separated list of engines. With the varia
 | `github` | Open-source repositories via GitHub Search API (auto-boosted on repo/library queries) | None |
 | `searxng` | Self-hosted SearXNG JSON API (`QUELLE_SEARXNG_URL`, optional `QUELLE_SEARXNG_ENGINES` / `QUELLE_SEARXNG_CATEGORIES`) | None |
 
-By default (`QUELLE_SEARCH_MODE=fuse`), when multiple engines are configured, Quelle queries eligible engines **in parallel**, uses a **primary-aware tail-cut grace window** (600 ms after a primary web engine answers; up to 1,400 ms if only secondary engines have answered while a primary engine is still in flight), deduplicates canonical URLs, and merges results using **weighted Reciprocal Rank Fusion (RRF)** with a cross-engine consensus bonus. Specialized engines (`wikipedia`, `stackexchange`, `hackernews`, `arxiv`, `github`) are skipped automatically on unrelated `site:` domains, and English-centric `stackexchange`/`hackernews` are skipped on non-English non-technical queries. Set `QUELLE_SEARCH_MODE=rotate` to restore single-engine round-robin fallback. Nonempty results are cached for 15 minutes; rate-limited engines enter cooldown automatically. Page fetches use unordered fast-fill completion with a 1.5 s rank-preservation grace window and per-host circuit breakers so stalled origins cannot block healthy results.
+By default (`QUELLE_SEARCH_MODE=fuse`), when multiple engines are configured, Quelle queries eligible engines **in parallel**, uses a **primary-aware tail-cut grace window** (600 ms after a primary web engine answers; up to 1,400 ms if only secondary engines have answered while a primary engine is still in flight), deduplicates canonical URLs, and merges results using **weighted Reciprocal Rank Fusion (RRF)** with a cross-engine consensus bonus. Specialized engines (`wikipedia`, `stackexchange`, `hackernews`, `arxiv`, `github`) are skipped automatically on unrelated `site:` domains, and English-centric `stackexchange`/`hackernews` are skipped on non-English non-technical queries. Set `QUELLE_SEARCH_MODE=rotate` to restore single-engine round-robin fallback. Nonempty results are cached for 15 minutes, unless no primary web engine answered; rate-limited engines enter cooldown automatically. Page fetches use unordered fast-fill completion with a 1.5 s rank-preservation grace window and per-host circuit breakers so stalled origins cannot block healthy results.
 
 Discovery allows up to six upstream attempts per API request, shared across the planned queries in answer mode. Rate-limited engines enter a cooldown. Mwmbl requests are also spaced to match its anonymous or keyed rate. Invalid engine names, duplicate entries, and missing keys for enabled engines stop startup.
 
@@ -292,7 +296,7 @@ Set all three connection variables together to enable answer generation. Omit al
 | `QUELLE_RENDER_CONCURRENCY` | `4` | Maximum simultaneous browser renders (Lightpanda or sidecar, 1–16). |
 | `QUELLE_CDP_POOL` | `true` | Keep a supervised persistent Lightpanda CDP server over a private Unix socket with asset blocking (`false` falls back to one-shot `lightpanda fetch`). |
 | `QUELLE_PDF_MAX_PAGES` | `150` | Default maximum pages extracted per PDF document (1–1,000; overridable per request via `maxPages`). |
-| `QUELLE_STATE_DIR` | None | Optional directory to persist incremental crawl snapshots (`sinceCrawlId`) across restarts. |
+| `QUELLE_STATE_DIR` | None | Optional writable directory that keeps crawl snapshots (`sinceCrawlId`), crawl checkpoints, and the search and page caches across restarts. Cached pages stay for up to 8 days (at most 4,096 pages and 512 MiB) so that daily or weekly incremental crawls can revalidate them instead of downloading them again. |
 | `QUELLE_SEARXNG_URL` | None | Self-hosted SearXNG base URL when `searxng` is enabled in `QUELLE_SEARCH_ENGINES`. |
 
 ### Optional sidecars (`QUELLE_BROWSER_URL` & `QUELLE_OCR_URL`)
