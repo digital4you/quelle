@@ -719,34 +719,8 @@ pub async fn map_handle(State(app): State<Arc<App>>, req: Request<Body>) -> Resp
         }
     }
 
-    // 1. Sitemaps per unique seed host
-    if input.use_sitemap {
-        let mut probed_origins = HashSet::new();
-        for seed in &seeds {
-            if discovered.len() >= limit || Instant::now() >= deadline {
-                break;
-            }
-            let origin = origin_key(seed);
-            if !probed_origins.insert(origin) {
-                continue;
-            }
-            let policy = robots::fetch_robots(seed, deadline).await;
-            let sm_urls = robots::discover_sitemap_urls(
-                seed,
-                &policy,
-                limit.saturating_sub(discovered.len()),
-                deadline,
-                |u| !seen.contains(u) && accept_url(u),
-            )
-            .await;
-            for u in sm_urls {
-                seen.insert(u.clone());
-                discovered.push(u);
-            }
-        }
-    }
-
-    // 2. Also extract links directly from seed pages
+    // 1. Links on the seed pages come first: a large sitemap would otherwise use
+    // up the limit and leave out the pages the site itself puts in its menu.
     let scrape_opts = ScrapeOptions {
         formats: vec![OutputFormat::Links],
         extract: ExtractOptions::default(),
@@ -772,6 +746,33 @@ pub async fn map_handle(State(app): State<Arc<App>>, req: Request<Body>) -> Resp
                 if accept_url(&link) && seen.insert(link.clone()) {
                     discovered.push(link);
                 }
+            }
+        }
+    }
+
+    // 2. Sitemaps per unique seed host
+    if input.use_sitemap {
+        let mut probed_origins = HashSet::new();
+        for seed in &seeds {
+            if discovered.len() >= limit || Instant::now() >= deadline {
+                break;
+            }
+            let origin = origin_key(seed);
+            if !probed_origins.insert(origin) {
+                continue;
+            }
+            let policy = robots::fetch_robots(seed, deadline).await;
+            let sm_urls = robots::discover_sitemap_urls(
+                seed,
+                &policy,
+                limit.saturating_sub(discovered.len()),
+                deadline,
+                |u| !seen.contains(u) && accept_url(u),
+            )
+            .await;
+            for u in sm_urls {
+                seen.insert(u.clone());
+                discovered.push(u);
             }
         }
     }
@@ -1772,11 +1773,18 @@ fn origin_key(url: &Url) -> String {
     )
 }
 
+/// `www.example.ch` and `example.ch` are one site, and usually one of them
+/// redirects to the other.
+fn site_host(url: &Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    Some(match host.strip_prefix("www.") {
+        Some(bare) if bare.contains('.') => bare.to_owned(),
+        _ => host,
+    })
+}
+
 fn seed_hosts(seeds: &[Url]) -> HashSet<String> {
-    seeds
-        .iter()
-        .filter_map(|u| u.host_str().map(str::to_ascii_lowercase))
-        .collect()
+    seeds.iter().filter_map(site_host).collect()
 }
 
 fn host_matches(
@@ -1788,21 +1796,14 @@ fn host_matches(
     if allow_external {
         return true;
     }
-    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+    let Some(host) = site_host(url) else {
         return false;
     };
-    if allowed_hosts.contains(&host) {
-        return true;
-    }
-    if allow_subdomains {
-        for base in allowed_hosts {
-            let root = base.strip_prefix("www.").unwrap_or(base);
-            if host == root || host.ends_with(&format!(".{root}")) {
-                return true;
-            }
-        }
-    }
-    false
+    allowed_hosts.contains(&host)
+        || (allow_subdomains
+            && allowed_hosts
+                .iter()
+                .any(|site| host.ends_with(&format!(".{site}"))))
 }
 
 pub(crate) fn path_matches(path: &str, include: &[String], exclude: &[String]) -> bool {

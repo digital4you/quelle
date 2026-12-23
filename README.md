@@ -144,6 +144,8 @@ curl -sS http://127.0.0.1:3000/api/map \
   --data '{"url":"https://example.org","limit":100}'
 ```
 
+Links on the seed pages come first, followed by sitemap entries until `limit` is reached. A host with and without `www.` counts as the same site.
+
 Optional fields: `urls` (multiple seeds), `search` (URL substring filter), `includeSubdomains`, `useSitemap` (default `true`), `includePaths`, `excludePaths`, `limit` (1–5000, default 200), `llmsTxt` (default `false`; returns a standard Markdown `llms.txt` site index grouped by top-level URL section).
 
 ### Crawl mode · `POST /api/crawl`
