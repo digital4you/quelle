@@ -20,6 +20,10 @@ use serde_json::{Value, json};
 use url::Url;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// `/api/content` returns up to 20 full pages, far more than fits in an agent's
+/// context, so searches without explicit limits get these.
+const SEARCH_LIMIT: usize = 5;
+const SEARCH_TOTAL_TOKENS: usize = 8000;
 
 pub struct McpBridge {
     client: Client,
@@ -81,16 +85,16 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "quelle_search",
-            "description": "Search the web with Quelle's parallel RRF meta-search and retrieve clean, citation-ready page content.",
+            "description": "Search the web with Quelle's parallel RRF meta-search and retrieve clean, citation-ready page content. By default returns the most relevant passages of up to 5 pages, about 8000 tokens in total. Raise totalMaxTokens for more, or read a full page with quelle_scrape.",
             "inputSchema": {
                 "type": "object",
                 "required": ["query"],
                 "properties": {
                     "query": { "type": "string", "description": "Search query" },
                     "language": { "type": "string", "enum": ["de", "fr", "it", "en"] },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 10 },
-                    "maxTokens": { "type": "integer", "minimum": 32, "maximum": 200000 },
-                    "totalMaxTokens": { "type": "integer", "minimum": 64, "maximum": 200000 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 10, "default": SEARCH_LIMIT },
+                    "maxTokens": { "type": "integer", "minimum": 32, "maximum": 200000, "description": "Token budget per page; replaces the default totalMaxTokens" },
+                    "totalMaxTokens": { "type": "integer", "minimum": 64, "maximum": 200000, "description": "Token budget across all pages (default 8000)" },
                     "focusQuery": { "type": "string" },
                     "chunks": { "type": "boolean" },
                     "structured": { "type": "boolean" }
@@ -195,6 +199,11 @@ pub fn map_tool_to_request(name: &str, arguments: Value) -> Result<(&'static str
                 return Err("quelle_search requires a non-empty 'query' string".to_owned());
             }
             obj.remove("stream");
+            obj.entry("limit").or_insert_with(|| json!(SEARCH_LIMIT));
+            if !obj.contains_key("maxTokens") {
+                obj.entry("totalMaxTokens")
+                    .or_insert_with(|| json!(SEARCH_TOTAL_TOKENS));
+            }
             Ok(("/api/content", Value::Object(obj)))
         }
         "quelle_scrape" => {

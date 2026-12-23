@@ -25,8 +25,14 @@ const DEFAULT_HOST_CONCURRENCY: usize = 2;
 const DEFAULT_HOST_SPACING: Duration = Duration::from_millis(250);
 const MAX_HOST_ENTRIES: usize = 2048;
 const CACHE_ENTRIES: usize = 256;
-const DISK_CACHE_MAX_PAGES: usize = 512;
 const CACHE_RETENTION: Duration = Duration::from_secs(30 * 60);
+/// Bodies on disk outlive their freshness so that daily or weekly crawls can
+/// revalidate them. They are only served after a 304 from the origin.
+const DISK_RETENTION: Duration = Duration::from_secs(8 * 24 * 60 * 60);
+const DISK_CACHE_MAX_PAGES: usize = 4096;
+const DISK_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Pruning reads the whole directory, so it runs once per this many writes.
+const DISK_PRUNE_INTERVAL: u64 = 64;
 const MAX_CACHED_BODY: usize = 512 * 1024;
 
 static HOST_CONCURRENCY: OnceLock<usize> = OnceLock::new();
@@ -162,7 +168,7 @@ fn unix_now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn prune_disk_dir(dir: &Path, max_files: usize) {
+fn prune_disk_dir(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -174,16 +180,24 @@ fn prune_disk_dir(dir: &Path, max_files: usize) {
                 .is_some_and(|n| n.ends_with(".json") && !n.ends_with(".tmp"))
         })
         .filter_map(|e| {
-            let mtime = e.metadata().ok()?.modified().ok()?;
-            Some((e.path(), mtime))
+            let meta = e.metadata().ok()?;
+            Some((e.path(), meta.modified().ok()?, meta.len()))
         })
         .collect();
-    if files.len() > max_files {
-        files.sort_by_key(|(_, m)| *m);
-        let remove_n = files.len().saturating_sub(max_files) + (max_files / 8).max(1);
-        for (path, _) in files.into_iter().take(remove_n) {
-            let _ = std::fs::remove_file(path);
+    files.sort_by_key(|(_, modified, _)| *modified);
+    let mut count = files.len();
+    let mut bytes: u64 = files.iter().map(|(_, _, size)| size).sum();
+    let now = SystemTime::now();
+    for (path, modified, size) in files {
+        let expired = now
+            .duration_since(modified)
+            .is_ok_and(|age| age >= DISK_RETENTION);
+        if !expired && count <= DISK_CACHE_MAX_PAGES && bytes <= DISK_CACHE_MAX_BYTES {
+            break;
         }
+        let _ = std::fs::remove_file(path);
+        count -= 1;
+        bytes -= size;
     }
 }
 
@@ -191,6 +205,7 @@ pub struct Politeness {
     hosts: Mutex<HashMap<String, Arc<HostState>>>,
     cache: Mutex<HashMap<String, (Instant, CachedResponse)>>,
     disk_dir: Mutex<Option<PathBuf>>,
+    disk_writes: AtomicU64,
     cache_hits_mem: AtomicU64,
     cache_hits_disk: AtomicU64,
     cache_misses: AtomicU64,
@@ -208,6 +223,7 @@ impl Politeness {
             hosts: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
             disk_dir: Mutex::new(None),
+            disk_writes: AtomicU64::new(0),
             cache_hits_mem: AtomicU64::new(0),
             cache_hits_disk: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
@@ -483,7 +499,7 @@ impl Politeness {
             return None;
         }
         let age = Duration::from_secs(unix_now_secs().saturating_sub(disk.stored_unix_secs));
-        if age >= CACHE_RETENTION {
+        if age >= DISK_RETENTION {
             let _ = std::fs::remove_file(&path);
             return None;
         }
@@ -540,7 +556,13 @@ impl Politeness {
         let tmp = dir.join(format!("{hash}.json.tmp"));
         if std::fs::write(&tmp, &bytes).is_ok() {
             let _ = std::fs::rename(&tmp, &target);
-            prune_disk_dir(&dir, DISK_CACHE_MAX_PAGES);
+            if self
+                .disk_writes
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(DISK_PRUNE_INTERVAL)
+            {
+                prune_disk_dir(&dir);
+            }
         }
     }
 
@@ -558,9 +580,8 @@ impl Politeness {
         if let Some((age, entry)) = self.disk_load(url)
             && age < max_age.min(entry.freshness)
         {
-            if let Ok(mut cache) = self.cache.lock() {
-                let stored = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
-                cache.insert(url.as_str().to_owned(), (stored, entry.clone()));
+            if let Some(stored) = Instant::now().checked_sub(age) {
+                self.remember(url, stored, entry.clone());
             }
             self.cache_hits_disk.fetch_add(1, Ordering::Relaxed);
             return Some(entry);
@@ -578,14 +599,7 @@ impl Politeness {
         {
             return Some(entry.clone());
         }
-        if let Some((age, entry)) = self.disk_load(url) {
-            if let Ok(mut cache) = self.cache.lock() {
-                let stored = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
-                cache.insert(url.as_str().to_owned(), (stored, entry.clone()));
-            }
-            return Some(entry);
-        }
-        None
+        self.disk_load(url).map(|(_, entry)| entry)
     }
 
     pub fn cache_remove(&self, url: &Url) {
@@ -603,6 +617,11 @@ impl Politeness {
             return;
         }
         self.disk_store(url, &entry);
+        self.remember(url, Instant::now(), entry);
+    }
+
+    /// Adds an entry to the memory cache, evicting the oldest when full.
+    fn remember(&self, url: &Url, stored: Instant, entry: CachedResponse) {
         let Ok(mut cache) = self.cache.lock() else {
             return;
         };
@@ -615,7 +634,7 @@ impl Politeness {
         {
             cache.remove(&oldest);
         }
-        cache.insert(url.as_str().to_owned(), (Instant::now(), entry));
+        cache.insert(url.as_str().to_owned(), (stored, entry));
     }
 }
 

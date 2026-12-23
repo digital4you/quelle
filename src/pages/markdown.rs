@@ -225,6 +225,65 @@ pub fn extract_links(document: &Html, base_url: &Url, max_links: usize) -> Vec<U
     links
 }
 
+/// Extracts deduplicated, resolved public HTTP(S) links from a Markdown or MDX
+/// document, ignoring images and anything inside code.
+pub fn extract_markdown_links(markdown: &str, base_url: &Url, max_links: usize) -> Vec<Url> {
+    static LINK: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            // [text](target "title"), where text may hold an image or brackets
+            r#"(!?)\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(\s*<?((?:[^()\s<>]|\([^()\s]*\))+)"#,
+            // <https://target>, [id]: target, and href="target" in MDX components
+            r#"|<(https?://[^\s<>]+)>|^\s{0,3}\[[^\]]+\]:\s*<?([^\s<>]+)|\bhref=["']([^"']+)["']"#,
+        ))
+        .expect("markdown link pattern")
+    });
+    let mut seen = HashSet::new();
+    let mut links = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for line in markdown.lines() {
+        if let Some((mark, count)) = super::chunks::fence_delimiter(line) {
+            match fence {
+                None => fence = Some((mark, count)),
+                Some((open, length)) if mark == open && count >= length => fence = None,
+                Some(_) => {}
+            }
+            continue;
+        }
+        if fence.is_some() {
+            continue;
+        }
+        // Code spans are blanked, not cut out, so [`name`](target) still counts.
+        let spans: Vec<&str> = line.split('`').collect();
+        let line = if spans.len() % 2 == 1 {
+            spans.into_iter().step_by(2).collect::<Vec<_>>().join("`")
+        } else {
+            line.to_owned()
+        };
+        for found in LINK.captures_iter(&line) {
+            if found.get(1).is_some_and(|image| !image.is_empty()) {
+                continue;
+            }
+            let Some(target) = (2..=5).find_map(|group| found.get(group)) else {
+                continue;
+            };
+            let Some(url) = base_url
+                .join(target.as_str())
+                .ok()
+                .and_then(|url| evidence_url(url).ok())
+            else {
+                continue;
+            };
+            if seen.insert(url.clone()) {
+                links.push(url);
+                if links.len() >= max_links {
+                    return links;
+                }
+            }
+        }
+    }
+    links
+}
+
 /// Converts an HTML document into clean, LLM-ready Markdown.
 pub fn html_to_markdown(
     document: &Html,

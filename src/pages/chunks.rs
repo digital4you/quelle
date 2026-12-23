@@ -90,7 +90,7 @@ fn strip_inline_md(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn fence_delimiter(line: &str) -> Option<(char, usize)> {
+pub(super) fn fence_delimiter(line: &str) -> Option<(char, usize)> {
     let trimmed = line.trim_start();
     let first = trimmed.chars().next()?;
     if first != '`' && first != '~' {
@@ -441,6 +441,109 @@ fn trim_chunk_to_budget(chunk: &mut Chunk, budget_tokens: usize) {
         .truncate(chunk.markdown[..end].trim_end().len());
     chunk.markdown.push('…');
     chunk.tokens = estimate_tokens(&chunk.markdown);
+}
+
+/// Condenses a document to about `budget` tokens for a model prompt. Up to a
+/// quarter of the budget keeps the opening, where titles, dates and summaries
+/// stand; the rest goes to the passages that best match `focus`. Returns `None`
+/// when the whole document fits.
+pub fn excerpt(markdown: &str, base_url: &Url, focus: &str, budget: usize) -> Option<String> {
+    if estimate_tokens(markdown) <= budget {
+        return None;
+    }
+    let piece = (budget / 4).clamp(32, DEFAULT_CHUNK_TOKENS);
+    let mut kept = split_oversized(chunk_markdown(markdown, base_url, &[], piece), piece);
+    let mut used = 0;
+    let opening = kept
+        .iter()
+        .take_while(|chunk| {
+            used += chunk.tokens;
+            used <= budget / 4
+        })
+        .count();
+    let rest = kept.split_off(opening);
+    used = kept.iter().map(|chunk| chunk.tokens).sum();
+    kept.extend(distill_chunks(
+        rest,
+        Some(focus),
+        Some(budget.saturating_sub(used)),
+    ));
+
+    let mut out = String::new();
+    let mut next = 0;
+    for chunk in &kept {
+        if chunk.index != next {
+            out.push_str("[…]\n\n");
+        }
+        out.push_str(&chunk.markdown);
+        out.push_str("\n\n");
+        next = chunk.index + 1;
+    }
+    out.truncate(out.trim_end().len());
+    Some(out)
+}
+
+/// Splits chunks above `max_tokens` at line ends, repeating the header of a
+/// table in each part. Chunking keeps tables and code whole, so a table larger
+/// than the budget would otherwise be dropped entirely.
+fn split_oversized(chunks: Vec<Chunk>, max_tokens: usize) -> Vec<Chunk> {
+    let mut out: Vec<Chunk> = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        if chunk.tokens <= max_tokens {
+            out.push(chunk);
+            continue;
+        }
+        let lines: Vec<&str> = chunk.markdown.lines().collect();
+        let mut parts = Vec::new();
+        let mut part = String::new();
+        let mut header = String::new();
+        for (index, line) in lines.iter().enumerate() {
+            if !is_pipe_table_line(line) {
+                header.clear();
+            } else if index == 0 || !is_pipe_table_line(lines[index - 1]) {
+                header = lines
+                    .get(index + 1)
+                    .filter(|next| is_pipe_table_line(next) && next.contains("---"))
+                    .map(|rule| format!("{line}\n{rule}\n"))
+                    .filter(|header| estimate_tokens(header) <= max_tokens / 2)
+                    .unwrap_or_default();
+            }
+            for segment in split_line(line, max_tokens * 4) {
+                if !part.is_empty()
+                    && estimate_tokens(&part) + estimate_tokens(segment) > max_tokens
+                {
+                    parts.push(std::mem::replace(&mut part, header.clone()));
+                }
+                part.push_str(segment);
+                part.push('\n');
+            }
+        }
+        parts.push(part);
+        out.extend(parts.into_iter().map(|markdown| Chunk {
+            tokens: estimate_tokens(&markdown),
+            markdown: markdown.trim_end().to_owned(),
+            ..chunk.clone()
+        }));
+    }
+    for (index, chunk) in out.iter_mut().enumerate() {
+        chunk.index = index;
+    }
+    out
+}
+
+/// Cuts a long line at spaces, or at the limit in scripts that use none.
+fn split_line(mut line: &str, max_chars: usize) -> Vec<&str> {
+    let mut parts = Vec::new();
+    while let Some((limit, _)) = line.char_indices().nth(max_chars) {
+        let cut = line[..limit]
+            .rfind(char::is_whitespace)
+            .filter(|&at| at > limit / 2)
+            .unwrap_or(limit);
+        parts.push(&line[..cut]);
+        line = line[cut..].trim_start();
+    }
+    parts.push(line);
+    parts
 }
 
 /// Joins selected chunks back into clean Markdown text.

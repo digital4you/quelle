@@ -1766,6 +1766,8 @@ pub async fn scrape(
                 let decoded = decode_bytes(&bytes, content_type.as_deref());
                 let cleaned = markdown::clean_negotiated_markdown(&decoded, &url);
                 let title = first_markdown_heading(&cleaned).unwrap_or_else(|| pdf_name(&url));
+                let links =
+                    want_links.then(|| markdown::extract_markdown_links(&cleaned, &url, 500));
                 let meta = PageMeta {
                     status_code: Some(status),
                     content_type,
@@ -1777,7 +1779,7 @@ pub async fn scrape(
                     title,
                     cleaned.clone(),
                     cleaned,
-                    want_links.then(Vec::new),
+                    links,
                     meta,
                     Some("markdown"),
                     cut,

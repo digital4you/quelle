@@ -26,14 +26,14 @@ use url::Url;
 use crate::{
     App, Failure, REQUEST_TIMEOUT, admit,
     discovery::{CallerEngines, CallerKeys, Language, Query, RESULTS_PER_QUERY, SearchOptions},
-    model::Message,
+    model::{Message, Model},
     pages::{self, ExtractOptions, OutputFormat, RenderMode, ScrapeOptions, ScrapedPage},
     privacy, problem,
     search::query_language,
-    truncate,
 };
 
 const MAX_BATCH_URLS: usize = 50;
+const EXTRACT_OUTPUT_TOKENS: usize = 2048;
 
 fn default_true() -> bool {
     true
@@ -406,6 +406,16 @@ pub async fn extract_handle(State(app): State<Arc<App>>, req: Request<Body>) -> 
         );
     };
 
+    // Names what to look for in pages too long to send whole.
+    let mut focus = String::new();
+    if let Some(schema) = &input.schema {
+        schema_terms(schema, &mut focus);
+    }
+    for text in [&input.query, &input.prompt].into_iter().flatten() {
+        focus.push_str(text);
+        focus.push(' ');
+    }
+
     let urls = if let Some(u) = input.url {
         vec![u]
     } else {
@@ -458,17 +468,6 @@ pub async fn extract_handle(State(app): State<Arc<App>>, req: Request<Body>) -> 
             .into_response();
     }
 
-    let sources_payload: Vec<Value> = pages_data
-        .iter()
-        .map(|p| {
-            json!({
-                "url": p.url,
-                "title": p.title,
-                "markdown": truncate(p.markdown.as_deref().unwrap_or(""), 12_000),
-            })
-        })
-        .collect();
-
     let system = format!(
         "You are a precise web data extractor. Extract ONLY facts grounded in the provided pages. \
          Return valid JSON matching the requested schema or instructions. Do not invent values; use null when absent.{}",
@@ -478,13 +477,23 @@ pub async fn extract_handle(State(app): State<Arc<App>>, req: Request<Body>) -> 
             .map(|p| format!("\n\nExtraction instructions:\n{p}"))
             .unwrap_or_default()
     );
-    let mut messages = Message::exchange(system, json!({ "pages": sources_payload }));
+    let sources: Vec<Url> = pages_data.iter().map(|p| p.url.clone()).collect();
+    let prompt = tokio::time::timeout_at(
+        deadline,
+        extraction_prompt(model, system, pages_data, focus),
+    )
+    .await
+    .unwrap_or(Err(Failure::Deadline));
+    let (mut messages, truncated) = match prompt {
+        Ok(ready) => ready,
+        Err(failure) => return problem(failure.status(), failure.code()),
+    };
     let schema_arg = input.schema.map(|s| ("extraction", s));
     let mut retried = false;
     let data = loop {
         let result = tokio::time::timeout_at(
             deadline,
-            model.complete(&messages, 2048, schema_arg.clone()),
+            model.complete(&messages, EXTRACT_OUTPUT_TOKENS, schema_arg.clone()),
         )
         .await
         .unwrap_or(Err(Failure::Deadline));
@@ -514,13 +523,127 @@ pub async fn extract_handle(State(app): State<Arc<App>>, req: Request<Body>) -> 
             Err(_) => return problem(StatusCode::BAD_GATEWAY, "invalid_extraction_output"),
         }
     };
-    let sources: Vec<Url> = pages_data.into_iter().map(|p| p.url).collect();
     Json(json!({
         "data": data,
         "sources": sources,
+        "truncated": truncated,
         "errors": errors,
     }))
     .into_response()
+}
+
+/// Builds the extraction prompt within the model's context. Pages that do not
+/// fit whole are condensed to their relevant passages; their URLs are returned
+/// with those cut off while reading, so callers know what was incomplete.
+async fn extraction_prompt(
+    model: &Model,
+    system: String,
+    pages: Vec<ScrapedPage>,
+    focus: String,
+) -> Result<([Message; 2], Vec<Url>), Failure> {
+    let pages = Arc::new(pages);
+    let focus: Arc<str> = focus.into();
+    let mut budget = model.context_limit.saturating_sub(EXTRACT_OUTPUT_TOKENS);
+    // The token estimate is rough, so the tokenizer decides whether it fits.
+    for _ in 0..4 {
+        let (pages, focus) = (Arc::clone(&pages), Arc::clone(&focus));
+        let (payload, truncated, used) =
+            tokio::task::spawn_blocking(move || condense_pages(&pages, &focus, budget))
+                .await
+                .map_err(|_| Failure::ContextTooLarge)?;
+        let messages = Message::exchange(system.clone(), json!({ "pages": payload }));
+        let fit = model.measure(&messages, EXTRACT_OUTPUT_TOKENS).await?;
+        if fit.fits() {
+            return Ok((messages, truncated));
+        }
+        budget = used * fit.available / fit.input * 9 / 10;
+        if budget == 0 {
+            break;
+        }
+    }
+    Err(Failure::ContextTooLarge)
+}
+
+/// Returns the page payload, the URLs of incomplete pages and the estimated
+/// tokens used.
+fn condense_pages(
+    pages: &[ScrapedPage],
+    focus: &str,
+    budget: usize,
+) -> (Vec<Value>, Vec<Url>, usize) {
+    let text = |page: &ScrapedPage| page.markdown.clone().unwrap_or_default();
+    let sizes: Vec<usize> = pages
+        .iter()
+        .map(|page| pages::chunks::estimate_tokens(&text(page)))
+        .collect();
+    let mut payload = Vec::with_capacity(pages.len());
+    let mut truncated = Vec::new();
+    let mut used = 0;
+    for (page, share) in pages.iter().zip(share_tokens(&sizes, budget)) {
+        let whole = text(page);
+        let excerpt = pages::chunks::excerpt(&whole, &page.url, focus, share);
+        if page.truncated || excerpt.is_some() {
+            truncated.push(page.url.clone());
+        }
+        let markdown = excerpt.unwrap_or(whole);
+        used += pages::chunks::estimate_tokens(&markdown);
+        payload.push(json!({ "url": page.url, "title": page.title, "markdown": markdown }));
+    }
+    (payload, truncated, used)
+}
+
+/// Splits `total` across pages: short pages stay whole and long ones share
+/// what is left equally.
+fn share_tokens(sizes: &[usize], total: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&index| sizes[index]);
+    let mut shares = vec![0; sizes.len()];
+    let mut left = total;
+    for (done, index) in order.into_iter().enumerate() {
+        shares[index] = sizes[index].min(left / (sizes.len() - done));
+        left -= shares[index];
+    }
+    shares
+}
+
+/// Collects property names, titles, descriptions and enum values.
+fn schema_terms(schema: &Value, out: &mut String) {
+    match schema {
+        Value::Object(map) => {
+            for (key, value) in map {
+                match (key.as_str(), value) {
+                    ("properties", Value::Object(properties)) => {
+                        for (name, property) in properties {
+                            let mut lower = false;
+                            for c in name.chars() {
+                                // `unitPrice` should match "unit price".
+                                if lower && c.is_uppercase() {
+                                    out.push(' ');
+                                }
+                                lower = c.is_lowercase();
+                                out.push(c);
+                            }
+                            out.push(' ');
+                            schema_terms(property, out);
+                        }
+                    }
+                    ("title" | "description", Value::String(text)) => {
+                        out.push_str(text);
+                        out.push(' ');
+                    }
+                    ("enum", Value::Array(values)) => {
+                        for text in values.iter().filter_map(Value::as_str) {
+                            out.push_str(text);
+                            out.push(' ');
+                        }
+                    }
+                    _ => schema_terms(value, out),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| schema_terms(item, out)),
+        _ => {}
+    }
 }
 
 /// Validates a JSON value against a lightweight subset of JSON Schema

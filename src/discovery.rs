@@ -605,6 +605,8 @@ impl EnginePool {
             eligible = (0..engines.len()).collect();
         }
 
+        let primary_expected = eligible.iter().any(|&idx| engines[idx].engine.is_primary());
+        let mut primary_answered = false;
         let mut empty = false;
         let mut unavailable = false;
         let mut limited = Duration::ZERO;
@@ -657,6 +659,7 @@ impl EnginePool {
             let was_primary = slot.engine.is_primary();
             if was_primary {
                 primary_in_flight = primary_in_flight.saturating_sub(1);
+                primary_answered |= result.is_ok();
             }
             match result {
                 Ok(hits) if hits.is_empty() => empty = true,
@@ -692,7 +695,13 @@ impl EnginePool {
 
         if !batches.is_empty() {
             let fused = fuse_candidates(batches, options.count);
-            self.store(key, &fused);
+            // Results without any main web engine are better than none, but the
+            // next request should ask the main engines again.
+            if primary_answered || !primary_expected {
+                self.store(key, &fused);
+            } else {
+                tracing::info!(stage = "discovery_cache", stored = false);
+            }
             return Ok(fused);
         }
         if empty {
